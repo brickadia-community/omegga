@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.24.1 - 2026-12-19
+
+### Fixes
+
+- Log the game's exit code and output when it exits before the remote console connects
+
 ## 1.24.0 - 2026-12-19
 
 Omegga now runs on Windows

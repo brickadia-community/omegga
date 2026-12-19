@@ -112,6 +112,8 @@ export function resolveConsoleMode(
 
 /** ms to wait for the instance record and the first connection */
 const REMOTE_CONNECT_TIMEOUT = 60_000;
+/** most lines kept of what the game prints before its console connects */
+const EARLY_OUTPUT_LINES = 40;
 /** ms the game gets to exit after `quit` before it is killed */
 const QUIT_TIMEOUT = 10_000;
 
@@ -218,6 +220,10 @@ export default class BrickadiaServer extends EventEmitter {
   #stopping: Promise<void> | null = null;
   #unknownCommands = new UnknownCommandWarnings();
   #stdoutLines = new StdoutLineTracker();
+  // with the remote console, what the game prints before its console
+  // connects; shown if it exits before then, as nothing else shows it
+  #earlyOutput: string[] = [];
+  #consoleReached = false;
 
   config: IConfig;
   path: string;
@@ -586,16 +592,23 @@ export default class BrickadiaServer extends EventEmitter {
       });
       this.#transport = transport;
       this.#unknownCommands.clear();
+      this.#earlyOutput = [];
+      this.#consoleReached = false;
       transport.on('line', this.lineListener);
-      transport.start(REMOTE_CONNECT_TIMEOUT).catch(err => {
-        if (this.#transport !== transport) return;
-        Logger.error(
-          'Could not reach the game through its remote console:',
-          err.message,
-        );
-        Logger.error('Stopping the server, as omegga cannot control it');
-        this.#killGame(child, transport);
-      });
+      transport.start(REMOTE_CONNECT_TIMEOUT).then(
+        () => {
+          if (this.#transport === transport) this.#consoleReached = true;
+        },
+        err => {
+          if (this.#transport !== transport) return;
+          Logger.error(
+            'Could not reach the game through its remote console:',
+            err.message,
+          );
+          Logger.error('Stopping the server, as omegga cannot control it');
+          this.#killGame(child, transport);
+        },
+      );
     }
 
     child.stdin.setDefaultEncoding('utf8');
@@ -865,6 +878,7 @@ export default class BrickadiaServer extends EventEmitter {
 
   // -- listeners for basic events (line, err, exit)
   errorListener(line: string) {
+    this.#keepEarlyOutput(line);
     Logger.verbose('ERROR'.red, line);
     this.emit('err', line);
     for (const { match, solution, name, message } of knownErrors) {
@@ -875,6 +889,41 @@ export default class BrickadiaServer extends EventEmitter {
           }`,
         );
       }
+    }
+  }
+
+  #keepEarlyOutput(line: string) {
+    if (!this.#transport || this.#consoleReached) return;
+    if (this.#earlyOutput.length < EARLY_OUTPUT_LINES)
+      this.#earlyOutput.push(stripAnsi(line));
+  }
+
+  /**
+   * The game exited before its remote console connected, so none of its
+   * output was shown: show it, once its output streams have closed.
+   */
+  async #reportEarlyExit(
+    child: ChildProcessWithoutNullStreams | null,
+    code: number | null,
+    signal: NodeJS.Signals | null,
+  ) {
+    if (child && !child.stdout.closed)
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 1000);
+        child.once('close', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    Logger.error(
+      'The game exited before omegga could connect to it',
+      signal ? `(signal ${signal})` : `(exit code ${code})`,
+    );
+    if (this.#earlyOutput.length) {
+      Logger.error('The game printed:');
+      for (const line of this.#earlyOutput) Logger.error('  ' + line);
+    } else {
+      Logger.error('The game printed nothing');
     }
   }
 
@@ -895,8 +944,11 @@ export default class BrickadiaServer extends EventEmitter {
     }
     transport.removeRecord();
     const child = this.#child;
+    const early = this.#consoleReached
+      ? Promise.resolve()
+      : this.#reportEarlyExit(child, code, signal);
     // the last log lines (LogExit) can still be on their way
-    transport.waitClosed(1000).then(() => {
+    Promise.all([transport.waitClosed(1000), early]).then(() => {
       // a launch wrapper that exited while its game still runs: the game
       // would keep the server's ports with nothing left to stop it. Its
       // console still being connected means the pid is still the game's
@@ -927,6 +979,7 @@ export default class BrickadiaServer extends EventEmitter {
    * log has stopped.
    */
   stdoutListener(line: string) {
+    this.#keepEarlyOutput(line);
     this.#transport?.offerStdoutLine(line);
     if (STDOUT_CRASH_REGEX.test(line)) this.emit('err', stripAnsi(line));
   }
