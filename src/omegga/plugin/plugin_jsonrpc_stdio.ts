@@ -13,12 +13,17 @@ import {
   JSONRPCServer,
   JSONRPCServerAndClient,
 } from 'json-rpc-2.0';
-import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import {
+  type ChildProcessWithoutNullStreams,
+  spawn,
+  spawnSync,
+} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'readline';
 import { asHttpResponse } from './http';
 import { Plugin } from './interface';
+import { PLATFORM } from './platform';
 import { bootstrap } from './plugin_node_safe/proxyOmegga';
 
 // TODO: check if version is compatible (v1 -> v2) from file
@@ -28,6 +33,43 @@ import { bootstrap } from './plugin_node_safe/proxyOmegga';
 const MAIN_FILE = 'omegga_plugin';
 const DOC_FILE = 'doc.json';
 const PLUGIN_FILE = 'plugin.json';
+// Windows can't run the usual bash launcher, so a plugin ships one of these
+// beside it, in this order of preference
+const WINDOWS_MAIN_FILES = ['omegga_plugin.exe', 'omegga_plugin.cmd'];
+
+/** The launcher this platform can run, or null when the plugin has none. */
+export function resolveMainFile(
+  pluginPath: string,
+  platform: string = PLATFORM,
+): string | null {
+  const names = platform === 'windows' ? WINDOWS_MAIN_FILES : [MAIN_FILE];
+  for (const name of names) {
+    const file = path.join(pluginPath, name);
+    if (fs.existsSync(file)) return file;
+  }
+  return null;
+}
+
+// node refuses to spawn a .cmd directly. cmd's /s strips the outermost pair of
+// quotes from the line, leaving the inner pair around the path; a Windows path
+// can't contain a quote, so nothing in it can end the quoting early. The bash
+// and .cmd launchers cd to the plugin directory themselves; an .exe starts
+// there, as they would.
+function spawnMainFile(file: string) {
+  if (file.toLowerCase().endsWith('.exe'))
+    return spawn(file, [], { cwd: path.dirname(file) });
+  if (!file.toLowerCase().endsWith('.cmd')) return spawn(file);
+  return spawn(
+    process.env.ComSpec ?? 'cmd.exe',
+    ['/d', '/s', '/c', `""${file}""`],
+    { windowsVerbatimArguments: true },
+  );
+}
+
+/** whether node has not yet seen the child exit */
+function isRunning(child: ChildProcessWithoutNullStreams) {
+  return child.exitCode === null && child.signalCode === null;
+}
 
 export default class RpcPlugin extends Plugin {
   // undefined until load() spawns the child and after kill()
@@ -36,15 +78,19 @@ export default class RpcPlugin extends Plugin {
   #errInterface: readline.Interface | undefined;
   #outInterface: readline.Interface | undefined;
 
-  // path to the binary spawned when the plugin loads
-  pluginFile: string;
+  // path to the binary spawned when the plugin loads, null when there is
+  // none for this platform
+  pluginFile: string | null;
 
   messageCounter: number;
 
-  // all RPC plugins require a main (binary) file and a doc file
+  // all RPC plugins require a main (binary) file and a doc file. a plugin with
+  // only the bash launcher is still this format on Windows, so that loading it
+  // can say what is missing
   static canLoad(pluginPath: string) {
     return (
-      fs.existsSync(path.join(pluginPath, MAIN_FILE)) &&
+      (fs.existsSync(path.join(pluginPath, MAIN_FILE)) ||
+        resolveMainFile(pluginPath) !== null) &&
       fs.existsSync(path.join(pluginPath, DOC_FILE))
     );
   }
@@ -66,7 +112,7 @@ export default class RpcPlugin extends Plugin {
     // TODO: validate documentation
     this.documentation = Plugin.readJSON(path.join(pluginPath, DOC_FILE));
     this.pluginConfig = Plugin.readJSON(path.join(pluginPath, PLUGIN_FILE));
-    this.pluginFile = path.join(pluginPath, MAIN_FILE);
+    this.pluginFile = resolveMainFile(pluginPath);
 
     this.eventPassthrough = this.eventPassthrough.bind(this);
     this.commands = [];
@@ -75,7 +121,7 @@ export default class RpcPlugin extends Plugin {
   }
 
   isLoaded() {
-    return !!this.#child && !this.#child.exitCode;
+    return !!this.#child && isRunning(this.#child);
   }
 
   // determing if a command is registered
@@ -119,8 +165,17 @@ export default class RpcPlugin extends Plugin {
           JSON.stringify(config),
         );
       }
+      if (!this.pluginFile) {
+        Logger.errorp(
+          'RPC plugin',
+          name.brightRed.underline,
+          'has no launcher for this platform (on Windows:',
+          WINDOWS_MAIN_FILES.join(' or ') + ')',
+        );
+        return false;
+      }
       verbose('Spawning child process');
-      this.#child = spawn(this.pluginFile);
+      this.#child = spawnMainFile(this.pluginFile);
       this.#child.stdin.setDefaultEncoding('utf8');
       this.#outInterface = readline.createInterface({
         input: this.#child.stdout,
@@ -233,8 +288,9 @@ export default class RpcPlugin extends Plugin {
     // an unloaded plugin stops exporting metrics rather than freezing its
     // last values into the scrape forever
     this.dropMetrics();
-    if (!this.#child || this.#child.exitCode) {
+    if (!this.#child || !isRunning(this.#child)) {
       this.detachListeners();
+      this.#child = undefined;
       this.emitStatus();
       return Promise.resolve(true);
     }
@@ -347,7 +403,7 @@ export default class RpcPlugin extends Plugin {
   // write a string to the child process
   writeln(line: string) {
     try {
-      if (this.#child && !this.#child.exitCode)
+      if (this.#child && isRunning(this.#child))
         this.#child.stdin.write(line + '\n');
     } catch {
       // the child probably died... oops!
@@ -365,8 +421,25 @@ export default class RpcPlugin extends Plugin {
     const child = this.#child;
     if (!child) return;
 
+    // an exited child has no exit event left to wait for, and its pid may
+    // already belong to another process
+    if (!isRunning(child)) {
+      this.#child = undefined;
+      this.emitStatus();
+      return;
+    }
+
     // create a promise for the exit of the process
     const promise = new Promise(resolve => child.once('exit', resolve));
+
+    // a .cmd launcher's plugin runs under cmd.exe, and killing cmd alone
+    // would leave it running, so Windows ends the whole tree. Until node sees
+    // the exit it holds the process open, so the pid can't have been reused
+    if (process.platform === 'win32' && child.pid) {
+      spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
+        windowsHide: true,
+      });
+    }
 
     // kill the process
     child.kill('SIGINT');
@@ -390,7 +463,8 @@ export default class RpcPlugin extends Plugin {
 
   eventPassthrough(type: string, ...args: unknown[]) {
     if (!this.#child) return;
-    this.notify(type, args);
+    // a `line` notification has always been just the text
+    this.notify(type, type === 'line' ? args.slice(0, 1) : args);
   }
 
   // setup the JSONRPC communication
@@ -463,6 +537,26 @@ export default class RpcPlugin extends Plugin {
     );
     rpc.addMethod('writeln', line =>
       this.server.writeln(line as unknown as string),
+    );
+    // through the remote console, waiting for the answer; these reject when
+    // the server uses the stdio console
+    rpc.addMethod('execCommand', (params: string | { command: string }) =>
+      this.server.execCommand(
+        typeof params === 'string' ? params : params?.command,
+      ),
+    );
+    rpc.addMethod('evalLuau', (params: string | { script: string }) =>
+      this.server.evalLuau(
+        typeof params === 'string' ? params : params?.script,
+      ),
+    );
+    rpc.addMethod('getInstanceInfo', () => this.server.getInstanceInfo());
+    rpc.addMethod(
+      'getConsoleCompletions',
+      (params: string | { text: string; offset?: number }) =>
+        typeof params === 'string'
+          ? this.server.getConsoleCompletions(params)
+          : this.server.getConsoleCompletions(params?.text, params?.offset),
     );
     rpc.addMethod('broadcast', line =>
       this.server.broadcast(line as unknown as string),

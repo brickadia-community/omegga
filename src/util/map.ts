@@ -3,6 +3,7 @@ export const DEFAULT_MAPS = [
   { name: 'peaks', brName: '/Game/Maps/Terrain/Peaks' },
   { name: 'studio', brName: '/Game/Maps/Studio/Studio' },
   { name: 'space', brName: '/Game/Maps/Space/Space' },
+  { name: 'wilds', brName: '/Game/Maps/VoxelTerrain/Wilds' },
 ];
 
 // Convert map brName to name

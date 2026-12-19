@@ -1,14 +1,28 @@
+import { uncategorizedText } from '@omegga/logLine';
 import Player from '@omegga/player';
 import { type MatchGenerator } from './types';
 
 const join: MatchGenerator<Player> = omegga => {
-  // username + id and a log counter to keep track of actual join messages
-  const userJoinInfo: {
-    counter: string;
-    UserName?: string;
-    UserId?: string;
-    DisplayName?: string;
-  }[] = [];
+  // the user fields of recent auth blocks, newest last. A join logs one block:
+  //   LogServerList: Auth payload valid. Result:
+  //   LogServerList: UserName: / DisplayName: / UserId: / HandleId:
+  //   (other lines)
+  //   LogNet: Join succeeded: <DisplayName>
+  // or, on newer builds, one line in place of the LogServerList block:
+  //   LogGameMode: Auth payload valid: user <UserName> (<DisplayName>), id <UserId>, handle <HandleId>.
+  // Grouping by the block rather than the frame counter works without the
+  // `[date][counter]` prefix, which remote console lines don't have.
+  type JoinFields = Partial<
+    Record<'UserName' | 'UserId' | 'DisplayName' | 'HandleId', string>
+  >;
+  const userJoinInfo: JoinFields[] = [];
+  const MAX_PENDING_JOINS = 32;
+  const startBlock = () => {
+    const block: JoinFields = {};
+    userJoinInfo.push(block);
+    if (userJoinInfo.length > MAX_PENDING_JOINS) userJoinInfo.shift();
+    return block;
+  };
 
   // username + id to get player state and controller
   const joiningPlayers: {
@@ -19,53 +33,71 @@ const join: MatchGenerator<Player> = omegga => {
     controller?: string;
   }[] = [];
 
-  // patterns to match PlayerState and PlayerController objects in GetAll commands
+  // patterns to match PlayerState and PlayerController objects in GetAll
+  // commands. An object path has no spaces, so a value with a fake path in
+  // it (a display name another GetAll prints) is not read as one
   const stateRegExp =
-    /BP_PlayerState_C .+?PersistentLevel\.(?<state>BP_PlayerState_C_\d+)\.UserName = (?<name>.+)$/;
+    /^\d+\) BP_PlayerState_C \S*?PersistentLevel\.(?<state>BP_PlayerState_C_\d+)\.UserName = (?<name>.+)$/;
   const controllerRegExp =
-    /BP_PlayerState_C .+?PersistentLevel\.(?<state>BP_PlayerState_C_\d+)\.Owner = .*?BP_PlayerController_C'.+?:PersistentLevel.(?<controller>BP_PlayerController_C_\d+)'/;
+    /^\d+\) BP_PlayerState_C \S*?PersistentLevel\.(?<state>BP_PlayerState_C_\d+)\.Owner = \S*?BP_PlayerController_C'\S*?:PersistentLevel\.(?<controller>BP_PlayerController_C_\d+)'/;
 
   return {
     // listen for join events and wait for PlayerController info
-    pattern(line, logMatch) {
+    pattern(line, logMatch, info) {
       if (logMatch?.groups) {
-        const { generator, counter, data } = logMatch.groups;
-        let joinData = userJoinInfo.find(l => l.counter === counter);
+        const { generator, data } = logMatch.groups;
 
         // LogServerList includes the new user information
         if (generator === 'LogServerList') {
-          // create joindata if it doesn't exist
-          if (!joinData) {
-            joinData = { counter };
-            userJoinInfo.push(joinData);
+          if (data === 'Auth payload valid. Result:') {
+            startBlock();
+            return;
           }
 
           // match on username or user id
           const match = data.match(
-            /^(?<field>UserName|UserId|DisplayName): (?<value>.+)$/,
+            /^(?<field>UserName|UserId|DisplayName|HandleId): (?<value>.+)$/,
           );
+          if (!match?.groups) return;
 
-          // put that value in the join data
-          if (match?.groups) {
-            joinData[
-              match.groups.field as 'UserName' | 'UserId' | 'DisplayName'
-            ] = match.groups.value;
-          }
+          // a field the current block already has starts the next one
+          const field = match.groups.field as keyof JoinFields;
+          let joinData = userJoinInfo[userJoinInfo.length - 1];
+          if (!joinData || joinData[field] != null) joinData = startBlock();
+          joinData[field] = match.groups.value;
+
+          // newer builds log the whole block as one line. The ids end the
+          // line, so a display name with parentheses in it still parses
+        } else if (generator === 'LogGameMode') {
+          const match = data.match(
+            /^Auth payload valid: user (?<UserName>\S+) \((?<DisplayName>.*)\), id (?<UserId>[0-9a-fA-F-]{36}), handle (?<HandleId>[0-9a-fA-F-]{36})\.$/,
+          );
+          if (!match?.groups) return;
+          Object.assign(startBlock(), match.groups);
 
           // LogNet lets us know the player successfully joined
         } else if (generator === 'LogNet') {
           // find which player joined
           const match = data.match(/^Join succeeded: (.+)$/);
 
-          // make sure this joindata corresponds to this player
+          // the newest block for this player
           // TODO: [BRICKADIA] display name used here instead of username...
-          if (
+          // (a reverse find: the frontend's lib predates Array.findLast)
+          const joinData =
             match &&
-            joinData &&
-            joinData.DisplayName === match[1] &&
-            joinData.UserName != null &&
-            joinData.UserId != null
-          ) {
+            [...userJoinInfo]
+              .reverse()
+              .find(
+                (
+                  j,
+                ): j is Required<
+                  Pick<JoinFields, 'UserName' | 'UserId' | 'DisplayName'>
+                > =>
+                  j.DisplayName === match[1] &&
+                  j.UserName != null &&
+                  j.UserId != null,
+              );
+          if (joinData) {
             // remove that player from our buffer
             userJoinInfo.splice(userJoinInfo.indexOf(joinData), 1);
 
@@ -84,8 +116,11 @@ const join: MatchGenerator<Player> = omegga => {
 
         // only match state and controllers if we have joining players
       } else if (joiningPlayers.length) {
-        const stateMatch = line.match(stateRegExp);
-        const controllerMatch = line.match(controllerRegExp);
+        // GetAll prints its output with no category
+        const text = uncategorizedText(line, info);
+        if (text === null) return;
+        const stateMatch = text.match(stateRegExp);
+        const controllerMatch = text.match(controllerRegExp);
 
         // this line matches our PlayerName -> PlayerState pattern
         if (stateMatch?.groups) {

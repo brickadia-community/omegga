@@ -24,6 +24,10 @@ Register custom `/commands` by returning `{registeredCommands: ['foo', 'bar']}` 
 | `store.keys`                   | _none_                                               | Get keys for all objects in plugin store                            | List of Strings                                                 |
 | `exec`                         | cmd (string)                                         | Writes a console command to Brickadia                               |                                                                 |
 | `writeln`                      | cmd (string)                                         | Same as `exec`                                                      |                                                                 |
+| `execCommand`                  | cmd (string), or {command: string}                   | Runs a console command and waits for its output (see below)         | {status, value, lines, lineInfo}                                |
+| `evalLuau`                     | script (string), or {script: string}                 | Runs a Luau script in the game (see below)                          | {status, value, lines, lineInfo}                                |
+| `getInstanceInfo`              | _none_                                               | The game's state (see below)                                        | {name, log, line, state, world, players, ...}                   |
+| `getConsoleCompletions`        | text (string), or {text: string, offset?: number}    | Console commands and variables matching the text (see below)        | {offset, total, entries: [{name, value, help}]}                 |
 | `broadcast`                    | line (string)                                        | Broadcasts a message to the server                                  |                                                                 |
 | `whisper`                      | {target: string, line: string}                       | Sends a message to a specific client                                |                                                                 |
 | `middlePrint`                  | {target: string, line: string}                       | Sends a middle print message to a specific client                   |                                                                 |
@@ -73,6 +77,8 @@ Register custom `/commands` by returning `{registeredCommands: ['foo', 'bar']}` 
 | `plugin.get`                   | target (string)                                      | Gets info on the target plugin                                      | Object                                                          |
 | `plugin.emit`                  | [target (string), event (string), ...args (any)]     | Emit a custom event to the target plugin                            |                                                                 |
 
+The remote console methods (`execCommand`, `evalLuau`, `getInstanceInfo`, `getConsoleCompletions`) answer with an error when the server uses the stdio console (older game builds on Linux) or is not running. See [Remote console](README.md#remote-console).
+
 ## Plugin Methods (You implement these)
 
 | Method               | Arguments                                                                                                                        | Description                                                                                                                                                                          | Required |
@@ -107,6 +113,7 @@ In a `plugins` directory create the following folder structure:
 - `plugins/myPlugin` - plugin folder (required)
 - `plugins/myPlugin/doc.json`
 - `plugins/myPlugin/omegga_plugin` - executable plugin file (required)
+- `plugins/myPlugin/omegga_plugin.exe` or `omegga_plugin.cmd` - what runs on Windows instead, which can't run a bash `omegga_plugin` (needed for Windows; the rust template ships an `omegga_plugin.cmd` that starts the built `.exe`)
 
 ## `omegga_plugin` (example, node javascript)
 

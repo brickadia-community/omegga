@@ -19,7 +19,6 @@ import bodyParser from 'body-parser';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import express from 'express';
 import expressSession from 'express-session';
-import hasbin from 'hasbin';
 import http from 'http';
 import https from 'https';
 import path from 'path';
@@ -99,8 +98,6 @@ export default class Webserver {
 
   // create the webserver
   async createServer() {
-    const hasOpenSSL = hasbin.sync('openssl');
-
     await importNedbIfNeeded(
       this.dataPath,
       this.database.sqlite,
@@ -110,34 +107,23 @@ export default class Webserver {
     // create a server with https if applicable
     const pickProtocol = async () => {
       if (this.options.https) {
-        if (hasOpenSSL) {
-          const certFile = await util.getSSLKeys(this.dataPath);
-          if (certFile) {
-            // handy notification of generated ssl certs
-            if (certFile.new) log('>>'.green, 'Generated new SSL certificate');
+        const certFile = await util.getSSLKeys(this.dataPath);
+        if (certFile) {
+          // handy notification of generated ssl certs
+          if (certFile.new) log('>>'.green, 'Generated new SSL certificate');
 
-            this.https = true;
-            return https.createServer(
-              {
-                key: certFile.keys.serviceKey,
-                cert: certFile.keys.certificate,
-              },
-              this.app,
-            );
-          } else {
-            error(
-              '!>'.red,
-              'Error generating SSL certificate - falling back to http',
-            );
-          }
+          this.https = true;
+          return https.createServer(
+            {
+              key: certFile.keys.serviceKey,
+              cert: certFile.keys.certificate,
+            },
+            this.app,
+          );
         }
-
-        // warn the user
-        log(
-          ':>'.yellow,
-          'Running web server with http - install',
-          'openssl'.yellow.underline,
-          'for https (more secure)',
+        error(
+          '!>'.red,
+          'Error generating SSL certificate - falling back to http',
         );
       }
 
@@ -145,7 +131,7 @@ export default class Webserver {
       return new http.Server(this.app);
     };
 
-    // create http(s) server based on openssl availability
+    // create the http(s) server
     this.server = await pickProtocol();
 
     this.app.set('trust proxy', 1);

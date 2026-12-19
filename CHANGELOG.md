@@ -1,6 +1,32 @@
 # Changelog
 
-## Latest
+## 1.24.0 - 2026-12-19
+
+Omegga now runs on Windows
+
+### Windows Support
+
+Install with `irm https://omegga.brickadia.dev/install.ps1 | iex`
+See docs for more info
+
+### EA4 Upgrades
+- New worlds can use the Wilds map: `/w new <name> Wilds`, the web UI's world list, and `createEmptyWorld` accept it, and `mapchange` reports it as `wilds`.
+- Bump brs-js to v4.1.0
+
+### Remote console
+
+- Omegga uses the game's remote console when it has one (`server.console`): getters are about 10x faster, and failed commands are reported right away
+- Plugins can get a console command's output (`execCommand`), run Luau (`evalLuau`) and read the game's state (`getInstanceInfo`)
+- Tab completes `/` commands in the terminal, and console commands after `/cmd`
+
+### Fixes
+
+- Some regex fixes for data fetching
+- Fix `getEnvironmentData` returning `null`, and `createEmptyWorld` and `saveWorldAs` timing out instaed of failing
+- Fix the hosting token showing in `--debug` output
+- `middlePrint` keeps its message on one line, and `broadcast` and `whisper` also split on a lone `\r`. A line break in a plugin's message could run the text after it as a console command.
+- Methods that build a console command from a plugin's arguments (world, save, prefab, preset and minigame names, ids, positions) throw when an argument holds a line break, and a quoted name throws when it holds a `"`. Before, the command could be cut short or run the rest as another command.
+- Fix `addMatcher`'s unregister function
 
 ## 1.23.0 - 2026-11-11
 

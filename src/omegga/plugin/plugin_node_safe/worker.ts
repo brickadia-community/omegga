@@ -7,12 +7,17 @@ import Logger from '@/logger';
 import { NOOP_PLUGIN_METRICS, PluginMetricsFacade } from '@/metrics/plugin';
 import { PLUGIN_LIMITS, Registry } from '@/metrics/registry';
 import OmeggaPlugin, {
+  ConsoleCompletions,
+  ConsoleInstanceInfo,
+  ConsoleResult,
+  LogLineInfo,
   OmeggaLike,
   PluginConfig,
   PluginInterop,
   PluginMetrics,
   PluginStore,
 } from '@/plugin';
+import { type CapturedOutput } from '@brickadia/remoteTransport';
 import Player from '@omegga/player';
 import Omegga from '@omegga/server';
 import OmeggaUtil from '@util';
@@ -24,7 +29,11 @@ import path from 'node:path';
 import { parentPort } from 'node:worker_threads';
 import { NodeVM } from 'vm2';
 import { buildTypedPlugin, PLUGIN_BUILD_DIR } from '../build';
-import { injectOmeggaPrototypes, ProxyOmegga } from './proxyOmegga';
+import {
+  injectOmeggaPrototypes,
+  ProxyOmegga,
+  type RemoteConsoleMethod,
+} from './proxyOmegga';
 Logger.VERBOSE = process.env.VERBOSE === 'true';
 
 const MAIN_FILE = 'omegga.plugin.js';
@@ -77,10 +86,16 @@ const emit = (action: string, ...args: unknown[]) => {
 
 // tell omegga to exec a command
 const exec = (cmd: string) => emit('exec', cmd);
+// run a command in omegga and get back what it logged
+const execCapture = async (cmd: string) => {
+  const output = (await emit('execCapture', cmd)) as CapturedOutput | null;
+  if (!output) throw new Error('execCapture needs the remote console');
+  return output;
+};
 
 // create the proxy omegga
 injectOmeggaPrototypes(ProxyOmegga, Omegga);
-const omegga = new ProxyOmegga(exec);
+const omegga = new ProxyOmegga(exec, execCapture);
 
 // add plugin fetcher
 omegga.getPlugin = async name => {
@@ -96,6 +111,33 @@ omegga.getPlugin = async name => {
     return null;
   }
 };
+
+// the remote console connection lives in the main thread, which answers with
+// the value or the error's message
+const remoteConsole = async (
+  method: RemoteConsoleMethod,
+  ...args: unknown[]
+) => {
+  const reply = (await emit('remoteConsole', method, ...cloneDeep(args))) as {
+    value?: unknown;
+    error?: string;
+  } | null;
+  if (!reply || reply.error !== undefined)
+    throw new Error(reply?.error ?? `${method} failed`);
+  return reply.value;
+};
+omegga.execCommand = command =>
+  remoteConsole('execCommand', command) as Promise<ConsoleResult>;
+omegga.evalLuau = script =>
+  remoteConsole('evalLuau', script) as Promise<ConsoleResult>;
+omegga.getInstanceInfo = () =>
+  remoteConsole('getInstanceInfo') as Promise<ConsoleInstanceInfo>;
+omegga.getConsoleCompletions = (text, offset) =>
+  remoteConsole(
+    'getConsoleCompletions',
+    text,
+    offset,
+  ) as Promise<ConsoleCompletions>;
 
 /*
   Plugin metrics live in this worker, not in the host: writes are local and
@@ -145,7 +187,9 @@ parent.on('brickadiaEvent', (type, ...args) => {
     return;
   }
   try {
-    omegga.emit(type, ...args);
+    if (type === 'line')
+      omegga.handleLine(args[0] as string, args[1] as LogLineInfo | undefined);
+    else omegga.emit(type, ...args);
   } catch (e) {
     Logger.errorp(
       pluginName.brightRed,

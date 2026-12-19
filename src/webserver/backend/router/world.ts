@@ -109,7 +109,9 @@ export const worldRouter = router({
       .input(
         z.object({
           name: z.string(),
-          level: z.enum(['Plate', 'Space', 'Studio', 'Peaks']).optional(),
+          level: z
+            .enum(['Plate', 'Space', 'Studio', 'Peaks', 'Wilds'])
+            .optional(),
         }),
       )
       .mutation(async ({ input, ctx }) => {

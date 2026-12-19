@@ -1,5 +1,8 @@
 # Installing on Windows (WSL)
 
+Omegga also runs [natively on Windows](windows.md). WSL is the alternative
+when you would rather run the Linux server.
+
 These are simple instructions to get Windows Subsystem for Linux installed.
 Once you have a shell in it, follow [Installing on Linux](linux.md).
 

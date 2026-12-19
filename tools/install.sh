@@ -138,7 +138,6 @@ dep_desc() {
     lib32)     echo "steamcmd, which is a 32-bit binary" ;;
     cabundle)  echo "steamcmd's TLS trust store" ;;
     git)       echo "plugins (a JS git can stand in)" ;;
-    openssl)   echo "https for the web UI (http without it)" ;;
   esac
 }
 
@@ -178,7 +177,7 @@ dep_packages() {
   esac
 }
 
-DEPS=(curl wget tar toolchain python3 lib32 cabundle git openssl)
+DEPS=(curl wget tar toolchain python3 lib32 cabundle git)
 
 missing=()
 check_dependencies() {

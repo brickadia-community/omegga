@@ -1,4 +1,5 @@
 import Logger from '@/logger';
+import { IS_WINDOWS } from '@/softconfig';
 import { type IPluginCommand, type OmeggaPlayer } from '@/plugin';
 import { steamcmdCheckUpdate, steamcmdDownloadGame } from '@/updater';
 import { readBinaryVersion } from '@omegga/matchers/version';
@@ -9,6 +10,7 @@ import { sanitize } from '@util/chat';
 import { checkWsl } from '@util/wsl';
 import { serverEvents } from '@webserver/backend/events';
 import readline from 'readline';
+import { type Completion, formatColumns, TerminalCompleter } from './completer';
 import { install, update as updatePlugins } from './plugin';
 
 declare global {
@@ -65,6 +67,12 @@ function gameCommand(
 }
 
 // subcommands of /user, rendered in /help and in the /user usage list
+/**
+ * ms omegga gives the game to stop after its console window is closed,
+ * inside the ~10 s Windows allows before it ends omegga
+ */
+const CONSOLE_CLOSE_DEADLINE = 7000;
+
 const USER_COMMANDS = [
   {
     command: '/user passwd <username>',
@@ -718,7 +726,7 @@ Players: ${status.players.length === 0 ? 'none'.grey : ''}
             {
               command: '/worlds new',
               desc: 'create a new world',
-              short: '/w new <name> [Plate|Space|Studio|Peaks]',
+              short: '/w new <name> [Plate|Space|Studio|Peaks|Wilds]',
             },
           ];
           log(
@@ -927,9 +935,12 @@ Players: ${status.players.length === 0 ? 'none'.grey : ''}
             | 'Plate'
             | 'Space'
             | 'Studio'
-            | 'Peaks';
-          if (!['Plate', 'Space', 'Studio', 'Peaks'].includes(map)) {
-            err(`Invalid preset "${map}". Valid map are: Plate, Space, Studio`);
+            | 'Peaks'
+            | 'Wilds';
+          if (!['Plate', 'Space', 'Studio', 'Peaks', 'Wilds'].includes(map)) {
+            err(
+              `Invalid map "${map}". Valid maps are: Plate, Space, Studio, Peaks, and Wilds`,
+            );
             return;
           }
           log(`Creating new world ${newWorldName.yellow}...`);
@@ -1071,15 +1082,35 @@ export default class Terminal {
   // the load (by Plugin.loadOrder) each plugin's console commands were last
   // checked for, so repeated status events do not repeat the warnings
   #clashChecked = new WeakMap<Plugin, number>();
+  #completer: TerminalCompleter;
   constructor(omegga: Omegga, options: IOmeggaOptions = {}) {
     this.options = options;
     this.omegga = omegga;
 
-    // terminal interface
+    this.#completer = new TerminalCompleter({
+      commands: () => [
+        ...COMMANDS.flatMap(c => c.aliases),
+        ...[...this.pluginConsoleCommands().values()].map(c => c.command.name),
+      ],
+      consoleAliases: COMMANDS.find(c => c.aliases.includes('cmd'))!.aliases,
+      query: text => this.omegga.getConsoleCompletions(text),
+    });
+
+    // terminal interface. readline holds typed keys back until the completer
+    // answers, so a console query that takes too long completes nothing
     this.rl = readline.createInterface({
       input: process.stdin,
       output: process.stdout,
       terminal: true,
+      completer: (
+        line: string,
+        callback: (err: null, result: [string[], string]) => void,
+      ) => {
+        this.#completer.complete(line).then(
+          completion => callback(null, this.#showCompletion(completion)),
+          () => callback(null, [[], line]),
+        );
+      },
     });
     this.rl.setPrompt('> '.brightGreen);
 
@@ -1102,7 +1133,7 @@ export default class Terminal {
       if (options.debug)
         this.log(
           '::'.blue,
-          /^Log\w+:/.test(l)
+          /^(?:\[[^\]]+\]\[[^\]]+\])?Log\w+:/.test(l)
             ? l.replace(/-Token="[^"]*"/, '-Token="REDACTED"')
             : l,
         );
@@ -1146,16 +1177,20 @@ export default class Terminal {
           launcherDone = true;
         }
       }
-
-      // [2025.07.07-20.45.40:310][845]LogBRWorldManager: World successfully loaded.
-      if (
-        l.match(
-          /^\[[^\]]+\]\[[^\]]+\]LogBRWorldManager: World successfully loaded\.$/,
-        )
-      ) {
-        info('World successfully loaded.');
-      }
     });
+
+    // [2025.07.07-20.45.40:310][845]LogBRWorldManager: World successfully loaded.
+    // A matcher gets the line's real category, so a chat message (or a later
+    // line of one) that says the same is not taken for it
+    omegga.addMatcher<boolean>(
+      (_line, match) =>
+        match?.groups?.generator === 'LogBRWorldManager' &&
+        match.groups.data === 'World successfully loaded.',
+      () => {
+        info('World successfully loaded.');
+        return true;
+      },
+    );
 
     // print debug events regardless of debug status
     omegga.on('debug', l => this.log('?>'.magenta, l));
@@ -1269,11 +1304,29 @@ export default class Terminal {
     this.rl.on('SIGINT', () => this.shutdown());
     process.on('SIGINT', () => this.shutdown());
     process.on('SIGTERM', () => this.shutdown());
+    if (IS_WINDOWS) {
+      // Ctrl+Break, and closing the console window, which gives node about
+      // 10 seconds before Windows ends it. The game gets `quit` through the
+      // remote console, but a Windows child outlives its parent, so it is
+      // killed before that window ends rather than left running hidden
+      process.on('SIGBREAK', () => this.shutdown());
+      process.on('SIGHUP', () => this.shutdown(CONSOLE_CLOSE_DEADLINE));
+    }
   }
 
-  // stop the server and close omegga - a second request force closes
-  async shutdown() {
+  /**
+   * Stop the server and close omegga; a second request force closes. With a
+   * deadline (ms), the game is killed and omegga exits once it passes.
+   */
+  async shutdown(deadline?: number) {
+    if (deadline !== undefined)
+      setTimeout(() => {
+        err('Server did not stop in time, killing it');
+        this.omegga.kill();
+        process.exit(1);
+      }, deadline).unref();
     if (this.#shuttingDown) {
+      if (deadline !== undefined) return;
       err('Force closing Omegga...');
       process.exit(1);
     }
@@ -1346,7 +1399,24 @@ export default class Terminal {
     }
   }
 
+  // print what readline can't show itself, and hand it the replacement
+  #showCompletion(completion: Completion): [string[], string] {
+    const { completeOn, replacement, list, more, help } = completion;
+    if (help) {
+      const name = help.value
+        ? `${help.name.yellow} = ${help.value}`
+        : help.name.yellow;
+      info([name, ...(help.text ? [help.text] : [])].join('\n'));
+    } else if (list.length) {
+      const columns = formatColumns(list, process.stdout.columns || 80);
+      if (more) columns.push(`...and ${more} more`.grey);
+      this.log(columns.join('\n'));
+    }
+    return [replacement === null ? [] : [replacement], completeOn];
+  }
+
   async handleLine(line: string) {
+    this.#completer.reset();
     // file only: readline echoed it already, and output with no sign of the
     // input that caused it is hard to read
     if (line.trim()) Logger.record('log', ['$'.grey, line]);

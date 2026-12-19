@@ -21,12 +21,21 @@ const touch = (...parts: string[]) => {
   return file;
 };
 
-const relative = (files: string[]) => files.map(f => path.relative(dir, f));
+// forward slashes, so the expectations read the same on Windows
+const relative = (files: string[]) =>
+  files.map(f => path.relative(dir, f).split(path.sep).join('/'));
+
+// NTFS and APFS fold case, so `b.brs` and `B.brs` are one file there
+const caseSensitive = () => {
+  touch('probe');
+  return !fs.existsSync(path.join(dir, 'PROBE'));
+};
 
 describe('findFiles', () => {
   it('finds nested files by extension, in glob 7 order', () => {
+    const folds = !caseSensitive();
     touch('saves', 'b.brs');
-    touch('saves', 'B.brs');
+    if (!folds) touch('saves', 'B.brs');
     touch('saves', 'a.brs');
     touch('saves', 'sub', 'deep', 'y.brs');
     touch('saves', 'sub', 'x.brs');
@@ -36,7 +45,7 @@ describe('findFiles', () => {
     expect(relative(findFiles(path.join(dir, 'saves'), '.brs'))).toEqual([
       'saves/a.brs',
       'saves/b.brs',
-      'saves/B.brs',
+      ...(folds ? [] : ['saves/B.brs']),
       'saves/sub/deep/y.brs',
       'saves/sub/x.brs',
     ]);
@@ -82,10 +91,12 @@ describe('findFiles', () => {
   });
 
   it('takes glob characters in the directory literally', () => {
-    touch('we[i]rd *', 'w.brs');
+    // `*` can't appear in a Windows file name
+    const weird = process.platform === 'win32' ? 'we[i]rd {x}' : 'we[i]rd *';
+    touch(weird, 'w.brs');
 
-    expect(relative(findFiles(path.join(dir, 'we[i]rd *'), '.brs'))).toEqual([
-      'we[i]rd */w.brs',
+    expect(relative(findFiles(path.join(dir, weird), '.brs'))).toEqual([
+      `${weird}/w.brs`,
     ]);
   });
 

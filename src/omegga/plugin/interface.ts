@@ -133,8 +133,9 @@ export class Plugin {
   constructor(pluginPath: string, omegga?: Omegga) {
     this.path = pluginPath;
     this.omegga = omegga;
+    // relative rather than a string replace, which needs a `/` separator
     this.shortPath = omegga
-      ? pluginPath.replace(path.join(omegga.path, PLUGIN_PATH) + '/', '')
+      ? path.relative(path.join(omegga.path, PLUGIN_PATH), pluginPath)
       : pluginPath;
   }
 

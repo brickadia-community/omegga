@@ -526,12 +526,151 @@ export interface MockEventEmitter {
   ): this;
 }
 
+/**
+ * How the game answered a remote console request: `ok`; `failed` for an
+ * unknown command or a Luau script that raised an error; `unavailable` when it
+ * can't run there or then (no such world, the game is still starting, a world
+ * without Luau); `unknownVerb` from a game build without the request.
+ */
+export type ConsoleStatus = 'ok' | 'failed' | 'unknownVerb' | 'unavailable';
+
+/** What a console command or Luau script answered, and what it logged */
+export interface ConsoleResult {
+  status: ConsoleStatus;
+  /**
+   * for a command, empty, or the reason when the status is not `ok`. For a
+   * Luau script, the lines it printed, then its return values separated by
+   * tabs; when it raised an error, this ends with the error
+   */
+  value: string;
+  /** the log lines it caused, as `line` events show them */
+  lines: string[];
+  /** where each of `lines` came from, in the same order */
+  lineInfo?: LogLineInfo[];
+}
+
+/**
+ * Where a log line came from. Text in a log message (chat, a name, a command
+ * that is echoed) can look like a log line of its own, so this is how a
+ * pattern tells a real `Category: ` line from text inside one.
+ */
+export interface LogLineInfo {
+  /**
+   * A later line of a log message with line breaks in it. It is text of that
+   * message, never a log line of its own, even when it looks like one.
+   * On stdout, any line without the `[date][counter]` prefix once the game
+   * has started printing it.
+   */
+  continuation: boolean;
+  /**
+   * The message's log category, `None` when it has none. Only the remote
+   * console gives it; a stdout line's category is read from the line.
+   */
+  category?: string;
+  /**
+   * With the remote console, the execution number of the console request
+   * that logged it, or 0 when no request did (a player's chat, a join).
+   */
+  execution?: number;
+}
+
+/** The game's state, from the remote console */
+export interface ConsoleInstanceInfo {
+  /** the instance's remote console name, or empty */
+  name: string;
+  /** full path of the game's log file */
+  log: string;
+  /** number of the next log line */
+  line: number;
+  /**
+   * `starting` before there is a game world, `menu` in the main menu,
+   * `loading` while a world loads, and `world` once it is loaded
+   */
+  state: string;
+  /** saved world file it loaded, or null */
+  world?: string | null;
+  /** with a game world: server, listen, client or standalone */
+  netmode?: string;
+  /** with a game world: the game network port, or 0 */
+  gameport?: number;
+  /** with a game world: brick updates not yet replicated */
+  pendingbricks?: number;
+  /** with a game world: the number of players */
+  players?: number;
+}
+
+/** A console command or variable matching the text typed so far */
+export interface ConsoleCompletion {
+  /** command or variable name */
+  name: string;
+  /** the variable's value, or empty for a command */
+  value: string;
+  /** help text, at most 4096 characters */
+  help: string;
+}
+
+export interface ConsoleCompletions {
+  /** index of the first entry among all matches */
+  offset: number;
+  /** total number of matches */
+  total: number;
+  /** up to 100 matches, starting at `offset` */
+  entries: ConsoleCompletion[];
+}
+
+/**
+ * the systems omegga runs on: node's `process.platform` names, except
+ * `windows` for `win32`
+ */
+export type OmeggaPlatform = 'linux' | 'windows';
+
 export interface OmeggaLike
   extends OmeggaCore,
     LogWrangling,
     InjectedCommands,
     MockEventEmitter {
   writeln(line: string): void;
+
+  /**
+   * Run a console command and wait for its output. Unlike `writeln`, this
+   * waits for the game to answer and collects the lines the command logged.
+   * Needs the remote console: rejects when the server uses the stdio console
+   * (older game builds on Linux) or is not running.
+   * @param command - console command, e.g. `br.Server.Status`
+   * @return the answer's status, and the lines the command logged
+   */
+  execCommand(command: string): Promise<ConsoleResult>;
+
+  /**
+   * Run a Luau script in the game. A dedicated server has no local player, so
+   * the script runs without one. Needs the remote console, like
+   * {@link OmeggaLike.execCommand}.
+   * @param script - Luau source, e.g. `print("hi") return 1 + 1`
+   * @return the answer's status; its value is the lines the script printed,
+   * then its return values separated by tabs (`"hi\n2"`)
+   */
+  evalLuau(script: string): Promise<ConsoleResult>;
+
+  /**
+   * Get the game's state: its log file, whether a world is loaded, its network
+   * port, and the player count. Needs the remote console, and rejects when
+   * the game answers with an error.
+   */
+  getInstanceInfo(): Promise<ConsoleInstanceInfo>;
+
+  /**
+   * Get the console commands and variables matching the text typed so far,
+   * with their help text. A name matches when it contains every word of the
+   * text, ignoring case. When nothing matches and the text is a command
+   * followed by arguments, that command is returned alone, so its help can be
+   * shown. Needs the remote console.
+   * @param text - the text typed so far, e.g. `server stat`
+   * @param offset - index of the first match to return, for more than 100
+   */
+  getConsoleCompletions(
+    text: string,
+    offset?: number,
+  ): Promise<ConsoleCompletions>;
 
   /** game CL version*/
   version: number;
@@ -545,6 +684,20 @@ export interface OmeggaLike
 
   /** verbose logging is enabled*/
   verbose: boolean;
+
+  /**
+   * how omegga talks to the game: `remote` for its remote console, which
+   * {@link OmeggaLike.execCommand} and the other remote console requests
+   * need, or `stdio`. null before the server first starts
+   */
+  readonly consoleMode: 'remote' | 'stdio' | null;
+
+  /**
+   * the system omegga runs on, as node's `process.platform` names it but
+   * `windows` for `win32`: a safe plugin's sandbox has no `process`, and an
+   * RPC plugin may run somewhere else
+   */
+  readonly platform: OmeggaPlatform;
 
   /** list of players */
   players: OmeggaPlayer[];
@@ -1331,18 +1484,36 @@ export interface LogWrangling {
   ): Promise<{ item: Item; members: Member[] }[]>;
 }
 
+/**
+ * A function pattern for a watcher or matcher. `match` is the line's
+ * `Category: data` match (`groups.generator` and `groups.data`), or null when
+ * the line is not a log line of its own: a later line of a message with line
+ * breaks, or (with the remote console) text that names a category its
+ * message wasn't logged in. `info` says where the line came from.
+ */
 export type WatcherPattern<T> = (
   line: string,
   match: RegExpMatchArray | null,
+  info?: LogLineInfo,
 ) => T | RegExpMatchArray | null | undefined | '[OMEGGA_WATCHER_DONE]';
 
+/**
+ * A matcher. A RegExp pattern is matched against every line's text,
+ * including the later lines of a message with line breaks; anchor it and
+ * check the category, or use a function pattern, when a player can write
+ * text that reaches the log.
+ */
 export type IMatcher<T> =
   | {
       pattern: RegExp;
       callback: (match: RegExpMatchArray) => boolean;
     }
   | {
-      pattern: (line: string, match: RegExpMatchArray | null) => T;
+      pattern: (
+        line: string,
+        match: RegExpMatchArray | null,
+        info?: LogLineInfo,
+      ) => T;
       callback: (match: RegExpMatchArray) => T;
     };
 
@@ -1492,13 +1663,21 @@ export interface PluginHttpResponse {
 export interface IPluginLaunch {
   /**
    * Executable inside the plugin directory, run as `<wrapper> <game command...>`.
-   * It must exec the command it is given.
+   * It must exec the command it is given. Either one path, or one per
+   * system (`{ "linux": "run.sh", "windows": "run.exe" }`), where
+   * a platform without an entry runs no wrapper.
    */
-  wrapper?: string;
+  wrapper?: string | Record<string, string>;
   /** Arguments appended to the game's command line. */
   args?: string[];
   /** Environment for the game process and wrappers. */
   env?: Record<string, string>;
+  /**
+   * `false` launches the game with crash reporting off, as a plugin that
+   * changes the game should, so its crashes don't reach Brickadia. Omegga
+   * adds the switch for the exact game binary it starts.
+   */
+  crashReports?: boolean;
 }
 
 export interface PluginInterop {

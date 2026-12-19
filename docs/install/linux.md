@@ -9,9 +9,8 @@ curl -fsSL https://omegga.brickadia.dev/install.sh | bash
 ```
 
 This bash script will ask before installing anything, and refuses to install
-omegga as root. [Read what it does](linux.md#quick-setup). Windows users need
-[WSL](wsl.md) first: this script will not run on windows, and omegga
-is not supported on Windows.
+omegga as root. [Read what it does](linux.md#quick-setup). On Windows, use
+[the PowerShell installer](windows.md) instead, or [WSL](wsl.md).
 
 It checks what is installed, offers to install missing dependencies,
 installs node through nvm, and installs omegga. Nothing is installed without
@@ -43,15 +42,15 @@ and omegga; only the package names are left to you.
     ```sh
     sudo apt update && sudo apt upgrade
 
-    sudo apt install curl git build-essential python3 wget tar openssl lib32gcc-s1
+    sudo apt install curl git build-essential python3 wget tar lib32gcc-s1
     ```
 
     [What each of those is for](#packages). The names differ elsewhere:
 
     | | |
     | --- | --- |
-    | Fedora | `sudo dnf install curl git gcc gcc-c++ make python3 wget tar openssl glibc.i686 libgcc.i686 libstdc++.i686` |
-    | Arch | `sudo pacman -S --needed curl git base-devel python wget tar openssl lib32-gcc-libs` |
+    | Fedora | `sudo dnf install curl git gcc gcc-c++ make python3 wget tar glibc.i686 libgcc.i686 libstdc++.i686` |
+    | Arch | `sudo pacman -S --needed curl git base-devel python wget tar lib32-gcc-libs` |
 
     The 32-bit packages are for steamcmd. On Arch they come from the `multilib`
     repository, which ships disabled: uncomment `[multilib]` and the `Include`
@@ -133,7 +132,7 @@ Omegga depends on:
 
 ### Packages
 
-`sudo apt install curl git build-essential python3 wget tar openssl lib32gcc-s1`
+`sudo apt install curl git build-essential python3 wget tar lib32gcc-s1`
 covers all of these on Debian and Ubuntu.
 
 | Package | Needed for |
@@ -143,7 +142,6 @@ covers all of these on Debian and Ubuntu.
 | `wget`, `tar` | downloading and extracting steamcmd |
 | `lib32gcc-s1` | steamcmd itself, which is a 32-bit binary |
 | `git` | optional. plugin will install/update with a JS git when absent |
-| `openssl` | the web UI's https certificate. Without it the web UI falls back to http |
 
 SteamCMD is not on that list: omegga asks to install it on the first start, into
 `~/.config/omegga/steam`, or uses one already on `PATH`.

@@ -11,6 +11,7 @@ const stubOmegga = (plugins: Plugin[] = []) =>
     started: false,
     path: '/srv',
     pluginLoader: { plugins },
+    addMatcher: () => undefined,
   }) as unknown as Omegga;
 
 // a plugin that records the console commands it is sent instead of running

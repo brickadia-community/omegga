@@ -1,11 +1,18 @@
 import {
+  type ConsoleCompletions,
+  type ConsoleInstanceInfo,
+  type ConsoleResult,
+  type LogLineInfo,
   type OmeggaCore,
   type OmeggaLike,
+  type OmeggaPlatform,
   type OmeggaPlayer,
   type PluginInterop,
   type WatcherPattern,
 } from '@/plugin';
 import { type EnvironmentPreset } from '@brickadia/presets';
+import { type CapturedOutput } from '@brickadia/remoteTransport';
+import { type ConsoleMode } from '@brickadia/server';
 import {
   type BRBanList,
   type BRPlayerNameCache,
@@ -44,6 +51,8 @@ const bootstrapData = (omegga: Omegga) => ({
   stopping: omegga.stopping,
   config: omegga.config,
   currentMap: omegga.currentMap,
+  consoleMode: omegga.consoleMode,
+  platform: omegga.platform,
 });
 type BootstrapData = ReturnType<typeof bootstrapData>;
 
@@ -111,6 +120,15 @@ const STEAL_PROTOTYPES: Record<keyof Required<OmeggaCore>, true> = {
   getEnvironmentPresets: true,
 };
 
+/** the remote console requests a safe plugin makes through the main thread */
+export const REMOTE_CONSOLE_METHODS = [
+  'execCommand',
+  'evalLuau',
+  'getInstanceInfo',
+  'getConsoleCompletions',
+] as const;
+export type RemoteConsoleMethod = (typeof REMOTE_CONSOLE_METHODS)[number];
+
 const badBorrow = (name: string) =>
   new Error(`Method "${name}" not properly borrowed.`);
 
@@ -122,6 +140,8 @@ export class ProxyOmegga extends EventEmitter implements OmeggaLike {
   _tempSavePrefix = 'omegga_plugin_temp_';
 
   writeln: (line: string) => void;
+  /** a command's output, collected in the main thread (remote console only) */
+  execCapture: (line: string) => Promise<CapturedOutput>;
   version: number;
   players: Player[];
 
@@ -147,6 +167,11 @@ export class ProxyOmegga extends EventEmitter implements OmeggaLike {
 
   verbose!: boolean;
 
+  /** watchLogChunk uses execCapture with the remote console */
+  consoleMode!: ConsoleMode | null;
+
+  platform!: OmeggaPlatform;
+
   started!: boolean;
   starting!: boolean;
   stopping!: boolean;
@@ -162,11 +187,15 @@ export class ProxyOmegga extends EventEmitter implements OmeggaLike {
 
   logWrangler: LogWrangler;
 
-  constructor(exec: (line: string) => void) {
+  constructor(
+    exec: (line: string) => void,
+    execCapture: (line: string) => Promise<CapturedOutput>,
+  ) {
     super();
     this.setMaxListeners(Infinity);
 
     this.writeln = exec;
+    this.execCapture = execCapture;
 
     this.version = -1;
 
@@ -174,7 +203,6 @@ export class ProxyOmegga extends EventEmitter implements OmeggaLike {
 
     // log wrangler wrangles logs... it reads brickadia logs and clumps them together
     this.logWrangler = new LogWrangler(this as unknown as Omegga);
-    this.on('line', this.logWrangler.callback);
     this.addMatcher = this.logWrangler.addMatcher;
     this.addWatcher = this.logWrangler.addWatcher;
     this.watchLogArray = this.logWrangler.watchLogArray;
@@ -255,6 +283,16 @@ export class ProxyOmegga extends EventEmitter implements OmeggaLike {
   ): Promise<{ item: Item; members: Member[] }[]> {
     throw badBorrow('watchLogArray');
   }
+
+  /**
+   * A log line from omegga: the wrangler gets where it came from, and `line`
+   * listeners get the text alone, as omegga's own do.
+   */
+  handleLine(line: string, info?: LogLineInfo) {
+    this.logWrangler.callback(line, info);
+    this.emit('line', line);
+  }
+
   getServerStatus(): Promise<IServerStatus> {
     throw badBorrow('getServerStatus');
   }
@@ -528,6 +566,23 @@ export class ProxyOmegga extends EventEmitter implements OmeggaLike {
   // overridden by the worker with an implementation that queries the host
   getPlugin(_name: string): Promise<PluginInterop | null> {
     throw badBorrow('getPlugin');
+  }
+  // the remote console requests are also overridden by the worker, as the
+  // console connection lives in the main thread
+  execCommand(_command: string): Promise<ConsoleResult> {
+    throw badBorrow('execCommand');
+  }
+  evalLuau(_script: string): Promise<ConsoleResult> {
+    throw badBorrow('evalLuau');
+  }
+  getInstanceInfo(): Promise<ConsoleInstanceInfo> {
+    throw badBorrow('getInstanceInfo');
+  }
+  getConsoleCompletions(
+    _text: string,
+    _offset?: number,
+  ): Promise<ConsoleCompletions> {
+    throw badBorrow('getConsoleCompletions');
   }
 }
 

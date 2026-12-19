@@ -60,6 +60,9 @@ omegga:
   singleUser: false # disable web-ui auth users
   https: true # enable https for web-ui
   debug: false # debug logging
+  # run plugin setup.sh scripts in the built-in bash sandbox on Linux too, as
+  # they always are on Windows (experimental)
+  experimentalSetupSandbox: false
 server:
   port: 7777 # game server port
   map: Plate # map name
@@ -68,6 +71,11 @@ server:
   # when false, crash reports aren't uploaded: the server launches with Brickadia's
   # -AllowCustomArchivesAndDisableCrashReporterForVersion=CL<changelist> (read from the binary)
   crashreports: true
+  # how omegga talks to the game: `remote` uses Brickadia's remote console,
+  # `stdio` the game's stdin and stdout (Linux only). `auto` uses the remote
+  # console when the game binary has it, and stdio otherwise. Windows needs the
+  # remote console: there the game doesn't read stdin, and stdout is incomplete
+  console: auto
   # When branch is present, steamcmd is not used. This is for ALPHA only, and Omegga may not work for Brickadia A5 anymore.
   #branch: release:release-server # branch alias:branch name
   steambeta: public # try `unstable`

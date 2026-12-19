@@ -3,6 +3,7 @@ import { type IPluginLaunch } from '@/plugin';
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
+import { PLATFORM, platformName } from './plugin/platform';
 
 /**
  * Runtime check of a doc.json `launch` block (see IPluginLaunch); doc.json is
@@ -10,9 +11,12 @@ import { z } from 'zod';
  */
 export const PluginLaunchSchema: z.ZodType<IPluginLaunch> = z
   .object({
-    wrapper: z.string().min(1).optional(),
+    wrapper: z
+      .union([z.string().min(1), z.record(z.string(), z.string().min(1))])
+      .optional(),
     args: z.array(z.string()).optional(),
     env: z.record(z.string(), z.string()).optional(),
+    crashReports: z.boolean().optional(),
   })
   .strict();
 
@@ -21,6 +25,8 @@ export interface LaunchOptions {
   wrappers: string[];
   args: string[];
   env: Record<string, string>;
+  /** plugins that asked for the game's crash reporting to be off */
+  crashReportsOffBy: string[];
 }
 
 export interface LaunchSource {
@@ -35,6 +41,23 @@ export interface LaunchSource {
 // a wrapper runs native code next to the game, which would let a sandboxed
 // plugin escape its sandbox
 const SANDBOXED_FORMATS = new Set(['node_safe']);
+
+// Windows has no execute bit (X_OK only checks that the file exists), so
+// there the extension decides what can be run. Batch files are left out: node
+// only runs them through cmd.exe, which would reparse the game's command line
+const WINDOWS_EXECUTABLES = new Set(['.exe', '.com']);
+
+function isExecutable(file: string, platform: string) {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+  } catch {
+    return false;
+  }
+  return (
+    platform !== 'windows' ||
+    WINDOWS_EXECUTABLES.has(path.extname(file).toLowerCase())
+  );
+}
 
 /** `${pluginDir}` and `${dataDir}` are the only placeholders. */
 function expand(value: string, pluginDir: string, dataDir: string) {
@@ -53,8 +76,14 @@ function expand(value: string, pluginDir: string, dataDir: string) {
 export function collectLaunchOptions(
   sources: LaunchSource[],
   dataDir: string,
+  platform: string = PLATFORM,
 ): LaunchOptions {
-  const options: LaunchOptions = { wrappers: [], args: [], env: {} };
+  const options: LaunchOptions = {
+    wrappers: [],
+    args: [],
+    env: {},
+    crashReportsOffBy: [],
+  };
 
   for (const source of sources) {
     if (source.launch === undefined) continue;
@@ -79,8 +108,22 @@ export function collectLaunchOptions(
     const launch = parsed.data;
     const dir = path.resolve(source.dir);
 
-    if (launch.wrapper) {
-      const wrapper = path.resolve(dir, launch.wrapper);
+    const wrapperFile =
+      typeof launch.wrapper === 'string'
+        ? launch.wrapper
+        : Object.entries(launch.wrapper ?? {}).find(
+            ([name]) => platformName(name) === platform,
+          )?.[1];
+    if (launch.wrapper && !wrapperFile)
+      Logger.verbose(
+        'Plugin',
+        source.name.yellow,
+        'has no launch wrapper for',
+        platform,
+      );
+
+    if (wrapperFile) {
+      const wrapper = path.resolve(dir, wrapperFile);
       if (!wrapper.startsWith(dir + path.sep)) {
         Logger.warn(
           'Ignoring launch options from plugin',
@@ -89,13 +132,11 @@ export function collectLaunchOptions(
         );
         continue;
       }
-      try {
-        fs.accessSync(wrapper, fs.constants.X_OK);
-      } catch {
+      if (!isExecutable(wrapper, platform)) {
         Logger.warn(
           'Ignoring launch options from plugin',
           source.name.yellow,
-          `(wrapper ${launch.wrapper} is missing or not executable)`,
+          `(wrapper ${wrapperFile} is missing or not executable)`,
         );
         continue;
       }
@@ -106,6 +147,8 @@ export function collectLaunchOptions(
       options.args.push(expand(arg, dir, dataDir));
     for (const [key, value] of Object.entries(launch.env ?? {}))
       options.env[key] = expand(value, dir, dataDir);
+    if (launch.crashReports === false)
+      options.crashReportsOffBy.push(source.name);
   }
 
   return options;

@@ -25,12 +25,20 @@ curl -fsSL https://omegga.brickadia.dev/install.sh | bash
 
 [Omegga `install.sh` Docs](install/linux.html#quick-setup) | [Omegga `install.sh` Source](https://github.com/brickadia-community/omegga/blob/master/tools/install.sh)
 
+On Windows, in PowerShell:
+
+```powershell
+irm https://omegga.brickadia.dev/install.ps1 | iex
+```
+
+[Omegga `install.ps1` Docs](install/windows.html) | [Omegga `install.ps1` Source](https://github.com/brickadia-community/omegga/blob/master/tools/install.ps1)
+
 
 ## Start here
 
 | | |
 | --- | --- |
-| [Installing](install/) | linux, WSL, a container, or Pterodactyl/Pelican |
+| [Installing](install/) | linux, Windows, WSL, a container, or Pterodactyl/Pelican |
 | [Running](running.md) | starting a server and keeping it updated |
 | [Troubleshooting](troubleshooting.md) | when it does not start |
 | [Configuration](config.md) | `omegga-config.yml`, field by field |

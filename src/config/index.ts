@@ -12,16 +12,32 @@ import { type IConfig, type IConfigFormat } from './types';
 import writer from './writer';
 export * from './types';
 
-export const store = new Configstore(
+const STORE_DEFAULTS = {
+  defaultOmegga: '.',
+  legacyBin: '',
+};
+type StoreKey = keyof typeof STORE_DEFAULTS;
+
+// Defaults are applied on read: given defaults, Configstore rewrites its file
+// on every construction, which is every omegga process, and on Windows two of
+// those renaming over the file at once fail with EPERM. Windows keeps it with
+// the rest of omegga's data rather than in ~/.config.
+const configstore = new Configstore(
   soft.PROJECT_NAME,
-  {
-    defaultOmegga: '.',
-    legacyBin: '',
-  },
-  {
-    globalConfigPath: true,
-  },
+  undefined,
+  soft.IS_WINDOWS
+    ? { configPath: path.join(soft.CONFIG_HOME, 'config.json') }
+    : { globalConfigPath: true },
 );
+
+export const store = {
+  get<K extends StoreKey>(key: K): (typeof STORE_DEFAULTS)[K] {
+    return configstore.get(key) ?? STORE_DEFAULTS[key];
+  },
+  set<K extends StoreKey>(key: K, value: (typeof STORE_DEFAULTS)[K]) {
+    configstore.set(key, value);
+  },
+};
 
 // find all format_EXT.js files in the formats path
 const formats: IConfigFormat[] = [format_js, format_yaml];

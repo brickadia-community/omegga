@@ -1,9 +1,16 @@
 import os from 'os';
 import path from 'path';
 
+export const IS_WINDOWS = process.platform === 'win32';
+
 // home directory for omegga config
 export const PROJECT_NAME = 'omegga';
-export const CONFIG_HOME = path.join(os.homedir(), '.config/' + PROJECT_NAME);
+export const CONFIG_HOME = IS_WINDOWS
+  ? path.join(
+      process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local'),
+      PROJECT_NAME,
+    )
+  : path.join(os.homedir(), '.config/' + PROJECT_NAME);
 export const GLOBAL_TOKEN = path.join(CONFIG_HOME, 'global_auth_token');
 
 export const DEFAULT_PORT = 8080;
@@ -52,12 +59,17 @@ export const BRICKADIA_INSTALLS = path.join(
 );
 
 export const STEAM_DIR = path.join(CONFIG_HOME, 'steam');
-export const STEAMCMD_PATH = path.join(STEAM_DIR, 'steamcmd.sh');
+export const STEAMCMD_PATH = path.join(
+  STEAM_DIR,
+  IS_WINDOWS ? 'steamcmd.exe' : 'steamcmd.sh',
+);
 export const DEFAULT_STEAM_APP_ID = '3017590'; // Brickadia app ID
 export function getAppId() {
   return process.env.STEAM_APP_ID ?? DEFAULT_STEAM_APP_ID;
 }
-export const GAME_BIN_PATH = 'Binaries/Linux/BrickadiaServer-Linux-Shipping';
+export const GAME_BIN_PATH = IS_WINDOWS
+  ? 'Binaries/Win64/BrickadiaServer-Win64-Shipping.exe'
+  : 'Binaries/Linux/BrickadiaServer-Linux-Shipping';
 export const LOCAL_LAUNCHER = path.join(
   CONFIG_HOME,
   'launcher/brickadia-launcher/main-brickadia-launcher',
@@ -134,6 +146,7 @@ export const METRIC_EMPTIES_BEFORE_PAUSE = 3;
 
 // rexport as default
 export default {
+  IS_WINDOWS,
   PROJECT_NAME,
   CONFIG_HOME,
   DEFAULT_PORT,

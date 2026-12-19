@@ -15,6 +15,7 @@ import path from 'node:path';
 import { collectLaunchOptions, type LaunchOptions } from './launch';
 import type Player from './player';
 import { Plugin } from './plugin/interface';
+import { PLATFORM, platformSupport } from './plugin/platform';
 import RpcPlugin from './plugin/plugin_jsonrpc_stdio';
 import NodeVmPlugin from './plugin/plugin_node_safe';
 import NodePlugin from './plugin/plugin_node_unsafe';
@@ -30,6 +31,11 @@ export interface IPluginJSON {
   loadPriority?: number;
   loadBefore?: string[];
   loadAfter?: string[];
+  /**
+   * Platforms the plugin runs on: `linux` or `windows` (`win32` works too,
+   * as in npm); `!name` excludes one. Same rules as npm's `os` field.
+   */
+  os?: string[];
 }
 
 // TODO: move doc.json to this file (maybe)
@@ -330,6 +336,23 @@ export class PluginLoader {
         Logger.errorp('Missing/invalid plugin documentation for', dir);
         return;
       }
+
+      const support = platformSupport(plugin.pluginConfig?.os);
+      if (support === 'unsupported') {
+        Logger.warnp(
+          'Skipping plugin',
+          path.basename(dir).yellow.underline,
+          `(its plugin.json "os" excludes ${PLATFORM})`,
+        );
+        return;
+      }
+      // most plugins predate Windows support, so silence only means unknown
+      if (support === 'unknown' && soft.IS_WINDOWS)
+        Logger.warnp(
+          'Plugin',
+          path.basename(dir).yellow.underline,
+          'does not say whether it supports Windows (plugin.json "os")',
+        );
 
       // create its storage
       const storage = new PluginStorage(this.pluginDb, plugin);

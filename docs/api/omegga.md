@@ -15,6 +15,8 @@ Extends [`OmeggaCore`](#omeggacore), [`LogWrangling`](#logwrangling), [`Injected
 | `version` | `number` | game CL version |
 | `Console` | `ConsoleCommands` | version-resolved Brickadia console command names, nested by namespace. e.g. `Omegga.Console.Bricks.Clear` resolves to the command string for the running game version ("Bricks.Clear" or "br.Bricks.Clear") |
 | `verbose` | `boolean` | verbose logging is enabled |
+| `consoleMode` | `'remote' \| 'stdio' \| null` | how omegga talks to the game: `remote` for its remote console, which `execCommand` and the other remote console requests need, or `stdio`. null before the server first starts |
+| `platform` | `OmeggaPlatform` | the system omegga runs on, as node's `process.platform` names it but `windows` for `win32`: a safe plugin's sandbox has no `process`, and an RPC plugin may run somewhere else |
 | `players` | `OmeggaPlayer[]` | list of players |
 | `host?` | `{ id: string; name: string }` | server host |
 | `started` | `boolean` | server is started |
@@ -34,6 +36,67 @@ Extends [`OmeggaCore`](#omeggacore), [`LogWrangling`](#logwrangling), [`Injected
 ```ts
 writeln(line: string): void
 ```
+
+### `execCommand`
+
+```ts
+execCommand(command: string): Promise<ConsoleResult>
+```
+
+Run a console command and wait for its output. Unlike `writeln`, this
+waits for the game to answer and collects the lines the command logged.
+Needs the remote console: rejects when the server uses the stdio console
+(older game builds on Linux) or is not running.
+
+| Param | Type | Description |
+| --- | --- | --- |
+| `command` | `string` | console command, e.g. `br.Server.Status` |
+
+**Returns** the answer's status, and the lines the command logged
+
+### `evalLuau`
+
+```ts
+evalLuau(script: string): Promise<ConsoleResult>
+```
+
+Run a Luau script in the game. A dedicated server has no local player, so
+the script runs without one. Needs the remote console, like
+`execCommand`.
+
+| Param | Type | Description |
+| --- | --- | --- |
+| `script` | `string` | Luau source, e.g. `print("hi") return 1 + 1` |
+
+**Returns** the answer's status; its value is the lines the script printed,
+then its return values separated by tabs (`"hi\n2"`)
+
+### `getInstanceInfo`
+
+```ts
+getInstanceInfo(): Promise<ConsoleInstanceInfo>
+```
+
+Get the game's state: its log file, whether a world is loaded, its network
+port, and the player count. Needs the remote console, and rejects when
+the game answers with an error.
+
+### `getConsoleCompletions`
+
+```ts
+getConsoleCompletions(text: string, offset?: number): Promise<ConsoleCompletions>
+```
+
+Get the console commands and variables matching the text typed so far,
+with their help text. A name matches when it contains every word of the
+text, ignoring case. When nothing matches and the text is a command
+followed by arguments, that command is returned alone, so its help can be
+shown. Needs the remote console.
+
+| Param | Type | Description |
+| --- | --- | --- |
+| `text` | `string` | the text typed so far, e.g. `server stat` |
+| `offset` | `number` | index of the first match to return, for more than 100 |
 
 ### `getPlugin`
 

@@ -74,7 +74,9 @@ describe('resolveLogOptions', () => {
   });
 
   it('resolves a relative dir against the working directory', () => {
-    expect(resolveLogOptions('/srv', { dir: './logs' })?.dir).toBe('/srv/logs');
+    expect(resolveLogOptions('/srv', { dir: './logs' })?.dir).toBe(
+      path.resolve('/srv', 'logs'),
+    );
   });
 });
 

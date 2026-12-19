@@ -80,8 +80,8 @@ const version: MatchGenerator<number> = omegga => {
   const LOG_PATH = path.join(omegga.dataPath, 'Saved/Logs/Brickadia.log');
 
   return {
-    pattern(line, _logMatch) {
-      if (!line.startsWith('LogPakFile')) return;
+    pattern(line, _logMatch, info) {
+      if (info?.continuation || !line.startsWith('LogPakFile')) return;
       if (line !== 'LogPakFile: Initializing PakPlatformFile') return;
 
       // The version is normally resolved up-front from the server binary

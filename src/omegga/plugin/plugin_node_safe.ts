@@ -10,7 +10,11 @@ import { asHttpResponse } from './http';
 import { Worker } from 'node:worker_threads';
 import readline from 'readline';
 import { Plugin } from './interface';
-import { bootstrap } from './plugin_node_safe/proxyOmegga';
+import {
+  bootstrap,
+  REMOTE_CONSOLE_METHODS,
+  type RemoteConsoleMethod,
+} from './plugin_node_safe/proxyOmegga';
 
 // Main plugin file (like index.js)
 // this isn't named 'index.js' or 'plugin.js' because those may be filenames
@@ -94,6 +98,40 @@ export default class NodeVmPlugin extends Plugin {
 
     // let the worker write commands to brickadia
     this.plugin.on('exec', (_, cmd) => omegga.writeln(cmd));
+    // watchLogChunk in the worker, with the remote console
+    this.plugin.on('execCapture', async (resp, cmd) => {
+      try {
+        this.notify(
+          resp,
+          omegga.consoleMode === 'remote'
+            ? await omegga.execCapture(cmd)
+            : null,
+        );
+      } catch (e) {
+        Logger.verbose(name, 'execCapture of', cmd, 'failed:', e);
+        this.notify(resp, null);
+      }
+    });
+
+    // the worker's execCommand, evalLuau, getInstanceInfo and
+    // getConsoleCompletions; an error goes back as its message
+    this.plugin.on(
+      'remoteConsole',
+      async (resp, method: RemoteConsoleMethod, ...args: unknown[]) => {
+        if (!REMOTE_CONSOLE_METHODS.includes(method)) {
+          this.notify(resp, { error: `unknown request ${String(method)}` });
+          return;
+        }
+        const fn = omegga[method] as (...args: unknown[]) => Promise<unknown>;
+        try {
+          this.notify(resp, { value: await fn.apply(omegga, args) });
+        } catch (e) {
+          this.notify(resp, {
+            error: e instanceof Error ? e.message : String(e),
+          });
+        }
+      },
+    );
 
     // storage interface
     this.plugin.on('store.get', async (resp, key) => {

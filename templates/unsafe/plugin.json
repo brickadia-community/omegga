@@ -1,4 +1,5 @@
 {
   "formatVersion": 1,
-  "omeggaVersion": ">={{omeggaVersion}}"
+  "omeggaVersion": ">={{omeggaVersion}}",
+  "os": ["linux", "windows"]
 }

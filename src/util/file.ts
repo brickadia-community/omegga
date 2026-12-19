@@ -156,3 +156,30 @@ export function copyFiles(srcDir: string, dstDir: string, files: string[]) {
     }
   }
 }
+
+/**
+ * Wait until a file exists and its size has stopped changing, for a file
+ * another process writes. Resolves false when that takes over `timeout` ms.
+ */
+export async function waitForFile(
+  file: string,
+  {
+    timeout = 3000,
+    interval = 25,
+  }: { timeout?: number; interval?: number } = {},
+): Promise<boolean> {
+  const deadline = Date.now() + timeout;
+  let lastSize = -1;
+  for (;;) {
+    let size = -1;
+    try {
+      size = fs.statSync(file).size;
+    } catch {
+      // not there yet
+    }
+    if (size > 0 && size === lastSize) return true;
+    lastSize = size;
+    if (Date.now() >= deadline) return false;
+    await new Promise(resolve => setTimeout(resolve, interval));
+  }
+}

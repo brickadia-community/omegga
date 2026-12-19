@@ -7,6 +7,11 @@ export const ServerConfigSchema = z.object({
   plugins: z.boolean().optional(),
   singleUser: z.boolean().optional(),
   debug: z.boolean().optional(),
+  /**
+   * Run plugin setup.sh scripts in the bash sandbox on Linux too, as they
+   * always are on Windows. Experimental.
+   */
+  experimentalSetupSandbox: z.boolean().optional(),
 });
 
 export const BrickadiaConfigSchema = z.object({
@@ -27,6 +32,12 @@ export const BrickadiaConfigSchema = z.object({
   launchArgs: z.string().optional(),
   remoteFiles: z.boolean().optional(),
   crashreports: z.boolean().optional(),
+  /**
+   * How omegga talks to the game: `remote` uses the game's remote console,
+   * `stdio` its stdin and stdout (Linux only). `auto` picks `remote` when the
+   * game binary has it.
+   */
+  console: z.enum(['auto', 'remote', 'stdio']).optional(),
   __LOCAL: z.boolean().optional(),
   __LEGACY: z.string().optional(),
 });

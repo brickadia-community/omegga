@@ -35,7 +35,7 @@ import { $activeWorld, $nextWorld } from '../../stores/worlds';
 import { trpc } from '../../trpc';
 import { WorldInspector } from './WorldInspector';
 
-const MAP_OPTIONS = ['Plate', 'Space', 'Studio', 'Peaks'];
+const MAP_OPTIONS = ['Plate', 'Space', 'Studio', 'Peaks', 'Wilds'];
 
 export const WorldList = () => {
   const canAccess = useRequireScope(Permissions.WorldList);

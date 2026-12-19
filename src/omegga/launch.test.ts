@@ -4,6 +4,9 @@ import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { collectLaunchOptions, type LaunchSource } from './launch';
 
+// a shell script is not runnable on Windows; an .exe is, by its extension
+const RUNNABLE = process.platform === 'win32' ? 'run.exe' : 'run.sh';
+
 describe('collectLaunchOptions', () => {
   let root: string;
   let pluginA: string;
@@ -15,10 +18,14 @@ describe('collectLaunchOptions', () => {
     pluginB = join(root, 'b');
     mkdirSync(pluginA);
     mkdirSync(pluginB);
-    writeFileSync(join(pluginA, 'run.sh'), '#!/bin/sh\nexec "$@"\n');
-    chmodSync(join(pluginA, 'run.sh'), 0o755);
+    writeFileSync(join(pluginA, RUNNABLE), '#!/bin/sh\nexec "$@"\n');
+    chmodSync(join(pluginA, RUNNABLE), 0o755);
     writeFileSync(join(pluginB, 'run.sh'), '#!/bin/sh\nexec "$@"\n');
     writeFileSync(join(pluginB, 'noexec.sh'), '');
+    for (const file of ['run.exe', 'run.cmd', 'run.bat']) {
+      writeFileSync(join(pluginB, file), '');
+      chmodSync(join(pluginB, file), 0o755);
+    }
   });
 
   afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -34,6 +41,7 @@ describe('collectLaunchOptions', () => {
       wrappers: [],
       args: [],
       env: {},
+      crashReportsOffBy: [],
     });
   });
 
@@ -41,18 +49,19 @@ describe('collectLaunchOptions', () => {
     const opts = collectLaunchOptions(
       [
         source(pluginA, {
-          wrapper: 'run.sh',
+          wrapper: RUNNABLE,
           args: ['-nocrashreports'],
           env: { MODS: '${dataDir}/Mods', LIB: '${pluginDir}/lib.so' },
         }),
       ],
       '/data',
     );
-    expect(opts.wrappers).toEqual([join(pluginA, 'run.sh')]);
+    expect(opts.wrappers).toEqual([join(pluginA, RUNNABLE)]);
     expect(opts.args).toEqual(['-nocrashreports']);
     expect(opts.env).toEqual({
       MODS: '/data/Mods',
-      LIB: join(pluginA, 'lib.so'),
+      // placeholders expand verbatim, so the separator stays a forward slash
+      LIB: `${pluginA}/lib.so`,
     });
   });
 
@@ -73,7 +82,12 @@ describe('collectLaunchOptions', () => {
       [source(pluginA, { wrapper: 'run.sh', args: ['-x'] }, 'node_safe')],
       '/d',
     );
-    expect(opts).toEqual({ wrappers: [], args: [], env: {} });
+    expect(opts).toEqual({
+      wrappers: [],
+      args: [],
+      env: {},
+      crashReportsOffBy: [],
+    });
   });
 
   it('ignores wrappers outside the plugin or not executable', () => {
@@ -84,7 +98,71 @@ describe('collectLaunchOptions', () => {
       ],
       '/d',
     );
-    expect(opts).toEqual({ wrappers: [], args: [], env: {} });
+    expect(opts).toEqual({
+      wrappers: [],
+      args: [],
+      env: {},
+      crashReportsOffBy: [],
+    });
+  });
+
+  it('picks the wrapper for this platform from a map', () => {
+    const launch = { wrapper: { [process.platform]: RUNNABLE }, args: ['-a'] };
+    expect(
+      collectLaunchOptions([source(pluginA, launch)], '/d').wrappers,
+    ).toEqual([join(pluginA, RUNNABLE)]);
+  });
+
+  it('runs no wrapper, but keeps the rest, on a platform the map skips', () => {
+    const opts = collectLaunchOptions(
+      [source(pluginA, { wrapper: { aix: RUNNABLE }, args: ['-a'] })],
+      '/d',
+    );
+    expect(opts).toEqual({
+      wrappers: [],
+      args: ['-a'],
+      env: {},
+      crashReportsOffBy: [],
+    });
+  });
+
+  it('only runs executables by extension on Windows', () => {
+    const opts = collectLaunchOptions(
+      [source(pluginB, { wrapper: 'run.sh' })],
+      '/d',
+      'windows',
+    );
+    expect(opts.wrappers).toEqual([]);
+  });
+
+  it('names Windows windows in a wrapper map, and takes win32 too', () => {
+    const pick = (wrapper: Record<string, string>) =>
+      collectLaunchOptions([source(pluginB, { wrapper })], '/d', 'windows')
+        .wrappers;
+    expect(pick({ windows: 'run.exe' })).toEqual([join(pluginB, 'run.exe')]);
+    expect(pick({ win32: 'run.exe' })).toEqual([join(pluginB, 'run.exe')]);
+    expect(pick({ linux: 'run.sh' })).toEqual([]);
+  });
+
+  it('runs an .exe but no batch file on Windows', () => {
+    const wrappers = (wrapper: string) =>
+      collectLaunchOptions([source(pluginB, { wrapper })], '/d', 'windows')
+        .wrappers;
+    expect(wrappers('run.exe')).toEqual([join(pluginB, 'run.exe')]);
+    expect(wrappers('run.cmd')).toEqual([]);
+    expect(wrappers('run.bat')).toEqual([]);
+  });
+
+  it('names the plugins that turn crash reporting off', () => {
+    const opts = collectLaunchOptions(
+      [
+        source(pluginA, { crashReports: false }),
+        source(pluginB, { crashReports: true, args: ['-b'] }),
+      ],
+      '/d',
+    );
+    expect(opts.crashReportsOffBy).toEqual([pluginA]);
+    expect(opts.args).toEqual(['-b']);
   });
 
   it('ignores malformed blocks', () => {
@@ -95,6 +173,11 @@ describe('collectLaunchOptions', () => {
       ],
       '/d',
     );
-    expect(opts).toEqual({ wrappers: [], args: [], env: {} });
+    expect(opts).toEqual({
+      wrappers: [],
+      args: [],
+      env: {},
+      crashReportsOffBy: [],
+    });
   });
 });

@@ -112,6 +112,97 @@ AutoRestart options
 
 <sub>Declared in [`src/plugin.ts`](https://github.com/brickadia-community/omegga/blob/master/src/plugin.ts).</sub>
 
+## `ConsoleResult`
+
+What a console command or Luau script answered, and what it logged
+
+| Property | Type | Description |
+| --- | --- | --- |
+| `status` | `ConsoleStatus` |  |
+| `value` | `string` | for a command, empty, or the reason when the status is not `ok`. For a Luau script, the lines it printed, then its return values separated by tabs; when it raised an error, this ends with the error |
+| `lines` | `string[]` | the log lines it caused, as `line` events show them |
+| `lineInfo?` | `LogLineInfo[]` | where each of `lines` came from, in the same order |
+
+<sub>Declared in [`src/plugin.ts`](https://github.com/brickadia-community/omegga/blob/master/src/plugin.ts).</sub>
+
+## `LogLineInfo`
+
+Where a log line came from. Text in a log message (chat, a name, a command
+that is echoed) can look like a log line of its own, so this is how a
+pattern tells a real `Category: ` line from text inside one.
+
+| Property | Type | Description |
+| --- | --- | --- |
+| `continuation` | `boolean` | A later line of a log message with line breaks in it. It is text of that message, never a log line of its own, even when it looks like one. On stdout, any line without the `[date][counter]` prefix once the game has started printing it. |
+| `category?` | `string` | The message's log category, `None` when it has none. Only the remote console gives it; a stdout line's category is read from the line. |
+| `execution?` | `number` | With the remote console, the execution number of the console request that logged it, or 0 when no request did (a player's chat, a join). |
+
+<sub>Declared in [`src/plugin.ts`](https://github.com/brickadia-community/omegga/blob/master/src/plugin.ts).</sub>
+
+## `OmeggaPlatform`
+
+the systems omegga runs on: node's `process.platform` names, except
+`windows` for `win32`
+
+```ts
+type OmeggaPlatform = 'linux' | 'windows'
+```
+
+<sub>Declared in [`src/plugin.ts`](https://github.com/brickadia-community/omegga/blob/master/src/plugin.ts).</sub>
+
+## `ConsoleStatus`
+
+How the game answered a remote console request: `ok`; `failed` for an
+unknown command or a Luau script that raised an error; `unavailable` when it
+can't run there or then (no such world, the game is still starting, a world
+without Luau); `unknownVerb` from a game build without the request.
+
+```ts
+type ConsoleStatus = 'ok' | 'failed' | 'unknownVerb' | 'unavailable'
+```
+
+<sub>Declared in [`src/plugin.ts`](https://github.com/brickadia-community/omegga/blob/master/src/plugin.ts).</sub>
+
+## `ConsoleInstanceInfo`
+
+The game's state, from the remote console
+
+| Property | Type | Description |
+| --- | --- | --- |
+| `name` | `string` | the instance's remote console name, or empty |
+| `log` | `string` | full path of the game's log file |
+| `line` | `number` | number of the next log line |
+| `state` | `string` | `starting` before there is a game world, `menu` in the main menu, `loading` while a world loads, and `world` once it is loaded |
+| `world?` | `string \| null` | saved world file it loaded, or null |
+| `netmode?` | `string` | with a game world: server, listen, client or standalone |
+| `gameport?` | `number` | with a game world: the game network port, or 0 |
+| `pendingbricks?` | `number` | with a game world: brick updates not yet replicated |
+| `players?` | `number` | with a game world: the number of players |
+
+<sub>Declared in [`src/plugin.ts`](https://github.com/brickadia-community/omegga/blob/master/src/plugin.ts).</sub>
+
+## `ConsoleCompletions`
+
+| Property | Type | Description |
+| --- | --- | --- |
+| `offset` | `number` | index of the first entry among all matches |
+| `total` | `number` | total number of matches |
+| `entries` | `ConsoleCompletion[]` | up to 100 matches, starting at `offset` |
+
+<sub>Declared in [`src/plugin.ts`](https://github.com/brickadia-community/omegga/blob/master/src/plugin.ts).</sub>
+
+## `ConsoleCompletion`
+
+A console command or variable matching the text typed so far
+
+| Property | Type | Description |
+| --- | --- | --- |
+| `name` | `string` | command or variable name |
+| `value` | `string` | the variable's value, or empty for a command |
+| `help` | `string` | help text, at most 4096 characters |
+
+<sub>Declared in [`src/plugin.ts`](https://github.com/brickadia-community/omegga/blob/master/src/plugin.ts).</sub>
+
 ## `WeaponClass`
 
 ```ts
@@ -289,13 +380,22 @@ type IPluginConfigDefinition = {
 
 ## `IMatcher`
 
+A matcher. A RegExp pattern is matched against every line's text,
+including the later lines of a message with line breaks; anchor it and
+check the category, or use a function pattern, when a player can write
+text that reaches the log.
+
 ```ts
 type IMatcher<T> = | {
       pattern: RegExp;
       callback: (match: RegExpMatchArray) => boolean;
     }
   | {
-      pattern: (line: string, match: RegExpMatchArray | null) => T;
+      pattern: (
+        line: string,
+        match: RegExpMatchArray | null,
+        info?: LogLineInfo,
+      ) => T;
       callback: (match: RegExpMatchArray) => T;
     }
 ```
@@ -332,10 +432,17 @@ type IWatcher<T> = {
 
 ## `WatcherPattern`
 
+A function pattern for a watcher or matcher. `match` is the line's
+`Category: data` match (`groups.generator` and `groups.data`), or null when
+the line is not a log line of its own: a later line of a message with line
+breaks, or (with the remote console) text that names a category its
+message wasn't logged in. `info` says where the line came from.
+
 ```ts
 type WatcherPattern<T> = (
   line: string,
   match: RegExpMatchArray | null,
+  info?: LogLineInfo,
 ) => T | RegExpMatchArray | null | undefined | '[OMEGGA_WATCHER_DONE]'
 ```
 

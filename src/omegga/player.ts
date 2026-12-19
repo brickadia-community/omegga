@@ -2,6 +2,8 @@ import type { OmeggaLike, OmeggaPlayer, WeaponClass } from '@/plugin';
 import { type IBrickBounds } from '@util/brick';
 import { type WriteSaveObject } from 'brs-js';
 import { brick as brickUtils, color } from '../util/';
+import { uncategorizedText } from './logLine';
+import { watchCommand } from './logWrangler';
 
 const DEFAULT_PERMS: Record<string, string[]> = {
   moderator: [
@@ -248,7 +250,9 @@ class Player implements OmeggaPlayer {
 
     const { name, id } = player;
 
-    const match = await omegga.addWatcher(
+    const match = await watchCommand(
+      omegga,
+      `${omegga.Console.Server.Players.PrintLeaderboardValue} "${name}" ${minigameIndex}`,
       (_line, match) => {
         if (match?.groups?.generator !== 'LogConsoleCommands') return;
 
@@ -260,13 +264,7 @@ class Player implements OmeggaPlayer {
         if (Number(test.groups.minigame) !== minigameIndex) return;
         return test;
       },
-      {
-        timeoutDelay: 1000,
-        exec: () =>
-          omegga.writeln(
-            `${omegga.Console.Server.Players.PrintLeaderboardValue} "${name}" ${minigameIndex}`,
-          ),
-      },
+      { timeoutDelay: 1000 },
     );
     const score = match?.[0]?.groups?.score;
     return score != null ? Number(score) : 0;
@@ -297,28 +295,22 @@ class Player implements OmeggaPlayer {
     const { name, id } = player;
 
     // LogConsoleCommands: <uuid> leaderboard value Key = 0
-    const match = await omegga
-      .addWatcher<RegExpMatchArray>(
-        (_line, match) => {
-          if (match?.groups?.generator !== 'LogConsoleCommands') return;
+    const match = await watchCommand<RegExpMatchArray>(
+      omegga,
+      `${omegga.Console.Server.Players.PrintLeaderboardValue} "${name}" "${key}"`,
+      (_line, match) => {
+        if (match?.groups?.generator !== 'LogConsoleCommands') return;
 
-          const test = match.groups.data.match(
-            /^(?<uuid>.+) leaderboard value (?<key>.+) = (?<value>-?\d+)$/,
-          );
-          if (!test?.groups) return;
-          if (test.groups.uuid !== id) return;
-          if (test.groups.key !== key) return;
-          return test;
-        },
-        {
-          timeoutDelay: 1000,
-          exec: () =>
-            omegga.writeln(
-              `${omegga.Console.Server.Players.PrintLeaderboardValue} "${name}" "${key}"`,
-            ),
-        },
-      )
-      .catch(() => null);
+        const test = match.groups.data.match(
+          /^(?<uuid>.+) leaderboard value (?<key>.+) = (?<value>-?\d+)$/,
+        );
+        if (!test?.groups) return;
+        if (test.groups.uuid !== id) return;
+        if (test.groups.key !== key) return;
+        return test;
+      },
+      { timeoutDelay: 1000 },
+    ).catch(() => null);
     const value = match?.[0]?.groups?.value;
     return value != null ? Number(value) : null;
   }
@@ -458,20 +450,20 @@ class Player implements OmeggaPlayer {
     if (!pawn) throw new Error(`no pawn response for ${this.controller}`);
     if (pawn === 'None') return null;
 
-    // given a player's pawn, match the player's position
+    // given a player's pawn, match the player's position. GetAll prints it
+    // with no category, from the start of the line
     const posRegExp = new RegExp(
-      `CapsuleComponent .+?PersistentLevel\\.${pawn}\\.CollisionCylinder\\.RelativeLocation = \\(X=(?<x>[\\d\\.-]+),Y=(?<y>[\\d\\.-]+),Z=(?<z>[\\d\\.-]+)\\)`,
+      `^\\d+\\) CapsuleComponent \\S*?PersistentLevel\\.${pawn}\\.CollisionCylinder\\.RelativeLocation = \\(X=(?<x>[\\d\\.-]+),Y=(?<y>[\\d\\.-]+),Z=(?<z>[\\d\\.-]+)\\)`,
     );
 
     // wait for the position promise
-    const [posMatch] = await omegga.addWatcher(posRegExp, {
+    const [posMatch] = await watchCommand(
+      omegga,
       // request the position for this player's pawn
-      exec: () =>
-        omegga.writeln(
-          `GetAll SceneComponent RelativeLocation Name=CollisionCylinder Outer=${pawn}`,
-        ),
-      timeoutDelay: 100,
-    });
+      `GetAll SceneComponent RelativeLocation Name=CollisionCylinder Outer=${pawn}`,
+      (line, _match, info) => uncategorizedText(line, info)?.match(posRegExp),
+      { timeoutDelay: 100 },
+    );
 
     const pos = posMatch?.groups;
     if (!pos) return null;
@@ -553,38 +545,36 @@ class Player implements OmeggaPlayer {
       }
     | undefined
   > {
-    const match = await this.#omegga
-      .addWatcher<{
-        materialIndex: string;
-        materialAlpha: string;
-        material: string;
-        color: number[];
-      }>(
-        line => {
-          // [date][counter]0) BP_PlayerState_C /Game/Maps/Plate/Plate.Plate:PersistentLevel.BP_PlayerState_C_2147482378.ColorSelectionState = (SelectedColor=(B=6,G=73,R=246,A=255),MaterialIndex=3,MaterialAlpha=5)
-          const match = line.match(
-            /^\[[^\]]+\]\[[^\]]+\]\d+\) BP_PlayerState_C .+?PersistentLevel\.(?<state>BP_PlayerState_C_\d+)\.ColorSelectionState = \(SelectedColor=\(B=(?<b>\d+),G=(?<g>\d+),R=(?<r>\d+),A=(?<a>\d+)\),MaterialIndex=(?<materialIndex>\d+),MaterialAlpha=(?<materialAlpha>\d+)\)$/,
-          );
-          if (!match?.groups) return;
-          if (match.groups.state !== this.state) return;
-          const colorRaw = [+match.groups.r, +match.groups.g, +match.groups.b];
-          return {
-            materialIndex: match.groups.materialIndex,
-            materialAlpha: match.groups.materialAlpha,
-            material:
-              brickUtils.BRICK_CONSTANTS.DEFAULT_MATERIALS[
-                Number(match.groups.materialIndex)
-              ],
-            color: colorRaw,
-          };
-        },
-        {
-          timeoutDelay: 1000,
-          exec: () =>
-            this.#omegga.writeln('GetAll BRPlayerState ColorSelectionState'),
-        },
-      )
-      .catch(() => null);
+    const match = await watchCommand<{
+      materialIndex: string;
+      materialAlpha: string;
+      material: string;
+      color: number[];
+    }>(
+      this.#omegga,
+      'GetAll BRPlayerState ColorSelectionState',
+      (line, _match, info) => {
+        // [date][counter]0) BP_PlayerState_C /Game/Maps/Plate/Plate.Plate:PersistentLevel.BP_PlayerState_C_2147482378.ColorSelectionState = (SelectedColor=(B=6,G=73,R=246,A=255),MaterialIndex=3,MaterialAlpha=5)
+        // (the remote console's lines have no [date][counter] prefix, and
+        // GetAll prints with no category)
+        const match = uncategorizedText(line, info)?.match(
+          /^\d+\) BP_PlayerState_C \S*?PersistentLevel\.(?<state>BP_PlayerState_C_\d+)\.ColorSelectionState = \(SelectedColor=\(B=(?<b>\d+),G=(?<g>\d+),R=(?<r>\d+),A=(?<a>\d+)\),MaterialIndex=(?<materialIndex>\d+),MaterialAlpha=(?<materialAlpha>\d+)\)$/,
+        );
+        if (!match?.groups) return;
+        if (match.groups.state !== this.state) return;
+        const colorRaw = [+match.groups.r, +match.groups.g, +match.groups.b];
+        return {
+          materialIndex: match.groups.materialIndex,
+          materialAlpha: match.groups.materialAlpha,
+          material:
+            brickUtils.BRICK_CONSTANTS.DEFAULT_MATERIALS[
+              Number(match.groups.materialIndex)
+            ],
+          color: colorRaw,
+        };
+      },
+      { timeoutDelay: 1000 },
+    ).catch(() => null);
     if (!match?.[0]) return;
     return match[0];
   }
@@ -594,7 +584,7 @@ class Player implements OmeggaPlayer {
     if (!pawn) return false;
 
     const reg =
-      /(?<index>\d+)\) BP_FigureV2_C .+?PersistentLevel\.(?<pawn>BP_FigureV2_C_\d+)\.bIsCrouched = (?<crouched>True|False)$/;
+      /^(?<index>\d+)\) BP_FigureV2_C \S*?PersistentLevel\.(?<pawn>BP_FigureV2_C_\d+)\.bIsCrouched = (?<crouched>True|False)$/;
 
     const resp = await this.#omegga.watchLogChunk<RegExpMatchArray>(
       'GetAll BP_FigureV2_C bIsCrouched Name=' + pawn,
@@ -613,7 +603,7 @@ class Player implements OmeggaPlayer {
     if (!pawn) return true;
 
     const reg =
-      /(?<index>\d+)\) BP_FigureV2_C .+?PersistentLevel\.(?<pawn>BP_FigureV2_C_\d+)\.bIsDead = (?<dead>True|False)$/;
+      /^(?<index>\d+)\) BP_FigureV2_C \S*?PersistentLevel\.(?<pawn>BP_FigureV2_C_\d+)\.bIsDead = (?<dead>True|False)$/;
 
     const resp = await this.#omegga.watchLogChunk<RegExpMatchArray>(
       'GetAll BP_FigureV2_C bIsDead Name=' + pawn,

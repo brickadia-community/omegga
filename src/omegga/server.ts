@@ -5,6 +5,7 @@ import {
   recordUnhandledRejection,
 } from '@/metrics/errors';
 import {
+  type LogLineInfo,
   type OmeggaUnsafe,
   type OmeggaPlayer,
   type PluginInterop,
@@ -27,7 +28,13 @@ import {
 import { type IConfig } from '@config/types';
 import { map as mapUtils, pattern, uuid } from '@util';
 import { readBrdbRevisions } from '@util/brdb';
-import { copyFiles, findFiles, mkdir, readWatchedJSON } from '@util/file';
+import {
+  copyFiles,
+  findFiles,
+  mkdir,
+  readWatchedJSON,
+  waitForFile,
+} from '@util/file';
 import Webserver from '@webserver/backend';
 import brs, {
   WorldReader,
@@ -40,6 +47,8 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve, sep } from 'path';
 import { type AutoRestartConfig } from '..';
 import commandInjector from './commandInjector';
+import { parseLogLine, uncategorizedText } from './logLine';
+import { watchCommandResult } from './logWrangler';
 import {
   EA2_VERSION,
   PREFAB_VERSION,
@@ -229,6 +238,78 @@ function writeTempPrefab(
 }
 
 // TODO: safe broadcast parsing
+
+/** a world that could not be created, which the bundle manager reports */
+const isWorldCreateError = (match: RegExpMatchArray | null) =>
+  match?.groups?.generator === 'LogBRBundleManager' &&
+  match.groups.data.startsWith('Error: Failed to create new world');
+
+// the line the crash handler prints once it is done, outside the log. From
+// the start of the line, so a chat message that quotes it is not a crash
+const CRASH_FINISHED_REGEX =
+  /^(?:\[[^\]]+\]\[[^\]]+\])?Engine crash handling finished; re-raising signal \d+ for the default handler\. Good bye\./;
+const CRITICAL_ERROR_REGEX =
+  /^(?:\[[^\]]+\]\[[^\]]+\])?LogCore: === Critical error: ===/;
+
+/**
+ * Whether a log line says the engine crashed. The critical error is a LogCore
+ * line; the crash handler's last line is printed outside the log, so on
+ * stdout it has no category of its own.
+ */
+export function isCrashLine(
+  line: string,
+  match: RegExpMatchArray | null,
+  info?: LogLineInfo,
+) {
+  if (
+    match?.groups?.generator === 'LogCore' &&
+    match.groups.data.startsWith('=== Critical error: ===')
+  )
+    return true;
+  // the remote console only has the log, so the line is not in it
+  return info?.category === undefined && CRASH_FINISHED_REGEX.test(line);
+}
+
+/** `LogConsoleCommands: Environment preset saved.` */
+const isPresetSaved = (match: RegExpMatchArray | null) =>
+  match?.groups?.generator === 'LogConsoleCommands' &&
+  match.groups.data.endsWith('Environment preset saved.');
+
+/** the map a ServerTravel loaded, or null for the error it can log instead */
+function mapChangeResult(
+  line: string,
+  match: RegExpMatchArray | null,
+  info?: LogLineInfo,
+) {
+  // LogLoad: Took 0.396473 seconds to LoadMap(/Game/Maps/Plate/Plate)
+  if (match?.groups?.generator === 'LogLoad')
+    return (
+      match.groups.data.match(/^Took .+ seconds to LoadMap\((?<map>.+)\)$/) ??
+      undefined
+    );
+  // ERROR: The map '...' is either short package name or does not exist.
+  // (logged with no category)
+  return (
+    uncategorizedText(line, info)?.match(/^ERROR: The map .+$/) ?? undefined
+  );
+}
+
+/**
+ * A plugin-provided name or id as one quoted console argument. A quote would
+ * end the argument early, so it is refused like a line break.
+ */
+export function quoteArg(value: string): string {
+  const text = String(value);
+  if (/["\r\n]/.test(text))
+    throw new Error(
+      `Console argument has a quote or line break: ${JSON.stringify(text)}`,
+    );
+  return `"${text}"`;
+}
+
+// every way a console write can be split into commands: a broadcast line
+// that held one would run what follows as its own command
+const LINE_BREAK = /\r\n|\r|\n/g;
 
 export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
   /** The save counter prevents omegga from saving over the same file */
@@ -442,20 +523,19 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
     });
 
     // detect engine crash from stderr or stdout
-    const crashHandler = (line: string) => {
-      if (
-        !this.crashDetected &&
-        (/Engine crash handling finished; re-raising signal \d+ for the default handler\. Good bye\./.test(
-          line,
-        ) ||
-          /LogCore: === Critical error: ===/.test(line))
-      ) {
-        Logger.error('Engine crash detected!');
-        this.crashDetected = true;
-      }
+    const crashDetected = () => {
+      if (this.crashDetected) return;
+      Logger.error('Engine crash detected!');
+      this.crashDetected = true;
     };
-    this.on('err', crashHandler);
-    this.on('line', crashHandler);
+    this.on('err', (line: string) => {
+      if (CRASH_FINISHED_REGEX.test(line) || CRITICAL_ERROR_REGEX.test(line))
+        crashDetected();
+    });
+    this.addMatcher<boolean>(isCrashLine, () => {
+      crashDetected();
+      return true;
+    });
 
     // when brickadia exits, stop omegga
     this.on('exit', () => {
@@ -574,7 +654,7 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
         const index = players.findIndex(p => p.id === player.id);
         if (index > -1) {
           const { position } = players[index];
-          this.writeln(
+          this.sendCommand(
             `${this.Console.Chat.Command} /TP "${player.name}" ${position.join(' ')} 0`,
           );
 
@@ -621,6 +701,16 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
     // stale. When the binary can't be read (e.g. launcher-managed installs) we
     // reset to -1 so the log parser (matchers/version) re-detects this boot.
     const binVersion = readBinaryVersion(this.getGameBinaryPath());
+
+    // a console setting that can't work here is caught before anything starts
+    try {
+      this.resolveConsoleMode();
+    } catch (err) {
+      Logger.errorp((err as Error).message);
+      this.starting = false;
+      return;
+    }
+
     this.version = binVersion ?? -1;
     if (binVersion != null) {
       Logger.verbose('Brickadia Version (from binary)', binVersion);
@@ -676,13 +766,19 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
       await this.pluginLoader.unload();
     }
     Logger.verbose('Stopping server');
-    super.stop();
+    const stopped = super.stop();
+    const remote = this.consoleMode === 'remote';
 
     const res = await Promise.race([
       new Promise(resolve => this.once('exit', () => resolve('exit'))),
+      // with the remote console the game gets `quit` and exits by itself
+      ...(remote ? [stopped.then(() => 'stopped')] : []),
       // Timeout after 10 seconds
       new Promise(resolve => setTimeout(() => resolve('timeout'), 10000)),
     ]);
+    // the game logs its exit before it has finished exiting; stopped settles
+    // once it is gone, or killed after its own timeout
+    if (remote) await stopped;
 
     Logger.verbose('Stop result:', res);
     if (this.stopping) this.emit('server:stopped');
@@ -708,11 +804,23 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
     copyFiles(homeAuthPath, authPath, BRICKADIA_AUTH_FILES);
   }
 
+  /**
+   * Writes one console command built from arguments. A line break in any of
+   * them would end the command and run the rest as another, so it is refused.
+   */
+  sendCommand(command: string) {
+    if (/[\r\n]/.test(command))
+      throw new Error(
+        `Console command has a line break: ${JSON.stringify(command)}`,
+      );
+    this.writeln(command);
+  }
+
   // TODO: split messages that longer than 512 characters
   // TODO: delete characters that are known to crash the game
   broadcast(...messages: string[]) {
     messages
-      .flatMap(m => m.toString().split('\n'))
+      .flatMap(m => m.toString().split(LINE_BREAK))
       .filter(m => m.length < 512)
       .forEach(m => this.writeln(`${this.Console.Chat.Broadcast} ${m}`));
   }
@@ -726,7 +834,7 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
 
     // whisper the messages to that player
     messages
-      .flatMap(m => m.toString().split('\n'))
+      .flatMap(m => m.toString().split(LINE_BREAK))
       .filter(m => m.length < 512)
       .forEach(m =>
         this.writeln(`${this.Console.Chat.Whisper} "${player.name}" ${m}`),
@@ -740,11 +848,11 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
     // player may have left before the message could be sent
     if (!player) return;
 
-    // whisper the messages to that player
-    if (message.length > 512) return;
-    this.writeln(
-      `${this.Console.Chat.StatusMessage} "${player.name}" ${message}`,
-    );
+    // a line break would end the command and start another, so a status
+    // message is kept on one line
+    const line = message.toString().replace(LINE_BREAK, ' ');
+    if (line.length > 512) return;
+    this.writeln(`${this.Console.Chat.StatusMessage} "${player.name}" ${line}`);
   }
 
   getPlayers(): {
@@ -811,26 +919,26 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
   }
 
   saveMinigame(index: number, name: string) {
-    this.writeln(
-      `${this.Console.Server.Minigames.SavePreset} ${index} "${name}"`,
+    this.sendCommand(
+      `${this.Console.Server.Minigames.SavePreset} ${index} ${quoteArg(name)}`,
     );
   }
 
   deleteMinigame(index: number) {
-    this.writeln(`${this.Console.Server.Minigames.Delete} ${index}`);
+    this.sendCommand(`${this.Console.Server.Minigames.Delete} ${index}`);
   }
 
   resetMinigame(index: number) {
-    this.writeln(`${this.Console.Server.Minigames.Reset} ${index}`);
+    this.sendCommand(`${this.Console.Server.Minigames.Reset} ${index}`);
   }
 
   nextRoundMinigame(index: number) {
-    this.writeln(`${this.Console.Server.Minigames.NextRound} ${index}`);
+    this.sendCommand(`${this.Console.Server.Minigames.NextRound} ${index}`);
   }
 
   loadMinigame(presetName: string, owner = '') {
-    this.writeln(
-      `${this.Console.Server.Minigames.LoadPreset} "${presetName}" ${owner ? `"${owner}"` : ''}`,
+    this.sendCommand(
+      `${this.Console.Server.Minigames.LoadPreset} ${quoteArg(presetName)} ${owner ? quoteArg(owner) : ''}`,
     );
   }
 
@@ -845,26 +953,41 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
   }
 
   async saveEnvironment(presetName: string): Promise<void> {
-    await this.addWatcher(/Environment preset saved.$/, {
-      // request the pawn for this player's controller (should only be one)
-      exec: () =>
-        this.writeln(
-          `${this.Console.Server.Environment.SavePreset} "${presetName}"`,
-        ),
-      timeoutDelay: 100,
-    });
+    const command = `${this.Console.Server.Environment.SavePreset} "${presetName}"`;
+    if (this.consoleMode === 'remote') {
+      const { status, value, lines, lineInfo } =
+        await this.execCommand(command);
+      if (
+        status !== 'ok' ||
+        !lines.some((line, i) =>
+          isPresetSaved(parseLogLine(line, lineInfo?.[i])),
+        )
+      )
+        throw new Error(
+          `environment preset "${presetName}" was not saved: ${value || status}`,
+        );
+    } else {
+      await this.addWatcher((_line, match) => isPresetSaved(match) || null, {
+        exec: () => this.writeln(command),
+        timeoutDelay: 100,
+      });
+    }
+
+    // the game logs the save before the preset file is written
+    await waitForFile(join(this.presetPath, 'Environment', presetName + '.bp'));
   }
 
   async getEnvironmentData(): Promise<EnvironmentPreset | null> {
     const saveName =
       this._tempSavePrefix + Date.now() + '_' + this._tempCounter.environment++;
-
-    await this.saveEnvironment(saveName);
-    const data = this.readEnvironmentData(saveName);
     const file = join(this.presetPath, 'Environment', saveName + '.bp');
-    if (existsSync(file)) unlinkSync(file);
 
-    return data;
+    try {
+      await this.saveEnvironment(saveName);
+      return this.readEnvironmentData(saveName);
+    } finally {
+      if (existsSync(file)) unlinkSync(file);
+    }
   }
 
   readEnvironmentData(saveName: string): EnvironmentPreset | null {
@@ -881,7 +1004,9 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
   }
 
   loadEnvironment(presetName: string) {
-    this.writeln(`${this.Console.Server.Environment.LoadPreset} ${presetName}`);
+    this.sendCommand(
+      `${this.Console.Server.Environment.LoadPreset} ${presetName}`,
+    );
   }
 
   loadEnvironmentData(
@@ -937,7 +1062,7 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
 
     if (!id) return;
 
-    this.writeln(`${this.Console.Bricks.Clear} ${id} ${quiet ? 1 : ''}`);
+    this.sendCommand(`${this.Console.Bricks.Clear} ${id} ${quiet ? 1 : ''}`);
   }
 
   clearRegion(
@@ -969,7 +1094,7 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
       // br.World.ClearRegion <Center> <Extent> [ClearBricks] [ClearEntities] [FilterUserId]
       const bricks = (options?.bricks ?? true) ? 1 : 0;
       const entities = (options?.entities ?? false) ? 1 : 0;
-      this.writeln(
+      this.sendCommand(
         `${this.Console.World.ClearRegion} ${center} ${extent} ${bricks} ${entities}${
           target ? ' ' + target : ''
         }`,
@@ -978,7 +1103,7 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
     }
 
     // legacy .brs region clear (bricks only)
-    this.writeln(
+    this.sendCommand(
       `${this.Console.Bricks.ClearRegion} ${center} ${extent}${
         target ? ' ' + target : ''
       }`,
@@ -999,7 +1124,7 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
 
     if (brsRemoved(this.version)) {
       // br.World.ClearAll [ClearBricks] [ClearEntities] [Silent]
-      this.writeln(
+      this.sendCommand(
         `${this.Console.World.ClearAll} ${bricks ? 1 : 0} ${
           entities ? 1 : 0
         } ${quiet ? 1 : 0}`,
@@ -1030,16 +1155,19 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
     if (!saveName) return;
 
     // add quotes around the filename if it doesn't have them (backwards compat w/ plugins)
-    if (!(saveName.startsWith('"') && saveName.endsWith('"')))
-      saveName = `"${saveName}"`;
+    saveName = quoteArg(
+      saveName.length > 1 && saveName.startsWith('"') && saveName.endsWith('"')
+        ? saveName.slice(1, -1)
+        : saveName,
+    );
 
     if (region?.center && region?.extent)
-      this.writeln(
+      this.sendCommand(
         `${this.Console.Bricks.SaveRegion} ${saveName} ${region.center.join(
           ' ',
         )} ${region.extent.join(' ')}`,
       );
-    else this.writeln(`${this.Console.Bricks.Save} ${saveName}`);
+    else this.sendCommand(`${this.Console.Bricks.Save} ${saveName}`);
   }
 
   async saveBricksAsync(
@@ -1109,10 +1237,13 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
     )
       return;
     // add quotes around the filename if it doesn't have them (backwards compat w/ plugins)
-    if (!(saveName.startsWith('"') && saveName.endsWith('"')))
-      saveName = `"${saveName}"`;
+    saveName = quoteArg(
+      saveName.length > 1 && saveName.startsWith('"') && saveName.endsWith('"')
+        ? saveName.slice(1, -1)
+        : saveName,
+    );
 
-    this.writeln(
+    this.sendCommand(
       `${this.Console.Bricks.Load} ${saveName} ${offX} ${offY} ${offZ} ${
         quiet ? 1 : 0
       } ${correctPalette ? 1 : 0} ${correctCustom ? 1 : 0}`,
@@ -1144,10 +1275,13 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
     if (!target) return;
 
     // add quotes around the filename if it doesn't have them (backwards compat w/ plugins)
-    if (!(saveName.startsWith('"') && saveName.endsWith('"')))
-      saveName = `"${saveName}"`;
+    saveName = quoteArg(
+      saveName.length > 1 && saveName.startsWith('"') && saveName.endsWith('"')
+        ? saveName.slice(1, -1)
+        : saveName,
+    );
 
-    this.writeln(
+    this.sendCommand(
       `${this.Console.Bricks.LoadTemplate} ${saveName} ${offX} ${offY} ${offZ}  ${
         correctPalette ? 1 : 0
       } ${correctCustom ? 1 : 0} "${target.name}"`,
@@ -1195,7 +1329,7 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
   async loadWorld(worldName: string): Promise<boolean> {
     worldName = worldName.replace(/\.brdb$/i, '');
     if (!worldName || !this.getWorldPath(worldName)) return false;
-    this.writeln(`${this.Console.World.Load} "${worldName}"`);
+    this.sendCommand(`${this.Console.World.Load} ${quoteArg(worldName)}`);
     const res = await Promise.race([
       // wait for the map to change
       new Promise(resolve =>
@@ -1217,8 +1351,8 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
     if (typeof revision !== 'number' || revision < 1) {
       throw new Error(`Invalid revision number: ${revision}`);
     }
-    this.writeln(
-      `${this.Console.World.LoadRevision} "${worldName}" ${revision}`,
+    this.sendCommand(
+      `${this.Console.World.LoadRevision} ${quoteArg(worldName)} ${revision}`,
     );
     const res = await Promise.race([
       // wait for the map to change
@@ -1242,8 +1376,11 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
     worldName = worldName.replace(/\.brdb$/i, '');
 
     try {
-      const match = await this.addWatcher<{ res: boolean }>(
+      const match = await watchCommandResult<{ res: boolean }>(
+        this,
+        `${this.Console.World.SaveAs} "${worldName}"`,
         (_line, match) => {
+          if (isWorldCreateError(match)) return { res: false };
           if (match?.groups?.generator !== 'LogBRWorldManager') return;
 
           const ok = match.groups.data.match(/^World files saved after /);
@@ -1256,12 +1393,7 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
             );
           return ok ? { res: true } : err ? { res: false } : undefined;
         },
-        {
-          exec: () => {
-            this.writeln(`${this.Console.World.SaveAs} "${worldName}"`);
-          },
-          timeoutDelay: 2000,
-        },
+        { timeoutDelay: 2000 },
       );
       return match?.[0]?.['res'] ?? false;
     } catch {
@@ -1274,7 +1406,9 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
     if (this.stopping || this.starting || !this.started) return false;
 
     try {
-      const match = await this.addWatcher<{ res: boolean }>(
+      const match = await watchCommandResult<{ res: boolean }>(
+        this,
+        `${this.Console.World.Save} 0`,
         (_line, match) => {
           if (match?.groups?.generator !== 'LogBRWorldManager') return;
 
@@ -1286,12 +1420,7 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
             match.groups.data.match(/^Error: (World has not been saved\.)?/);
           return ok ? { res: true } : err ? { res: false } : undefined;
         },
-        {
-          exec: () => {
-            this.writeln(`${this.Console.World.Save} 0`);
-          },
-          timeoutDelay: 2000,
-        },
+        { timeoutDelay: 2000 },
       );
       return match?.[0]?.['res'] ?? false;
     } catch {
@@ -1301,14 +1430,17 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
 
   async createEmptyWorld(
     worldName: string,
-    map: 'Plate' | 'Space' | 'Studio' | 'Peaks' = 'Plate',
+    map: 'Plate' | 'Space' | 'Studio' | 'Peaks' | 'Wilds' = 'Plate',
   ): Promise<boolean> {
     if (!worldName) return false;
     worldName = worldName.replace(/\.brdb$/i, '');
 
     try {
-      const match = await this.addWatcher<{ res: boolean }>(
+      const match = await watchCommandResult<{ res: boolean }>(
+        this,
+        `${this.Console.World.CreateEmpty} "${worldName}" ${map}`,
         (_line, match) => {
+          if (isWorldCreateError(match)) return { res: false };
           if (match?.groups?.generator !== 'LogBRWorldManager') return;
 
           const ok = match.groups.data.match(/^World files saved after /);
@@ -1317,14 +1449,7 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
           );
           return ok ? { res: true } : err ? { res: false } : undefined;
         },
-        {
-          exec: () => {
-            this.writeln(
-              `${this.Console.World.CreateEmpty} "${worldName}" ${map}`,
-            );
-          },
-          timeoutDelay: 2000,
-        },
+        { timeoutDelay: 2000 },
       );
       return match?.[0]?.['res'] ?? false;
     } catch {
@@ -1563,11 +1688,11 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
     const rootPart =
       rootEntityPersistentIndex >= 0
         ? ` ${rootEntityPersistentIndex} ${mirrorAxes}${
-            overrideUserId ? ` "${overrideUserId}"` : ''
+            overrideUserId ? ` ${quoteArg(overrideUserId)}` : ''
           }`
         : '';
-    this.writeln(
-      `${this.Console.Prefab.Load} "${path}" ${offX} ${offY} ${offZ} ${
+    this.sendCommand(
+      `${this.Console.Prefab.Load} ${quoteArg(path)} ${offX} ${offY} ${offZ} ${
         atOriginalPosition ? 1 : 0
       } ${orientation}${rootPart}`,
     );
@@ -1638,9 +1763,11 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
           ? WORLD_GRID_PERSISTENT_INDEX
           : -1;
     const rootPart =
-      rootIndex >= 0 ? ` ${rootIndex}${userId ? ` "${userId}"` : ''}` : '';
-    this.writeln(
-      `${this.Console.Prefab.SaveRegion} "${path}" ${center} ${extent} ${
+      rootIndex >= 0
+        ? ` ${rootIndex}${userId ? ` ${quoteArg(userId)}` : ''}`
+        : '';
+    this.sendCommand(
+      `${this.Console.Prefab.SaveRegion} ${quoteArg(path)} ${center} ${extent} ${
         entities ? 1 : 0
       }${rootPart}`,
     );
@@ -1692,8 +1819,8 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
     // the command accepts a player name or user id; prefer the resolved id
     const target = typeof player === 'object' ? player.id : player;
     if (!target) return;
-    this.writeln(
-      `${this.Console.Prefab.GiveToPlayer} "${path}" "${target}" ${
+    this.sendCommand(
+      `${this.Console.Prefab.GiveToPlayer} ${quoteArg(path)} ${quoteArg(target)} ${
         preserveOwnership ? 1 : 0
       }`,
     );
@@ -1707,12 +1834,11 @@ export default class Omegga extends OmeggaWrapper implements OmeggaUnsafe {
     const brName = mapUtils.n2brn(map);
 
     // wait for the server to change maps
-    const match = await this.addWatcher(
-      /^.*(LogLoad: Took .+ seconds to LoadMap\((?<map>.+)\))|(ERROR: The map .+)$/,
-      {
-        timeoutDelay: 30000,
-        exec: () => this.writeln(`ServerTravel ${brName}`),
-      },
+    const match = await watchCommandResult(
+      this,
+      `ServerTravel ${brName}`,
+      mapChangeResult,
+      { timeoutDelay: 30000 },
     );
     const success = !!(
       match &&

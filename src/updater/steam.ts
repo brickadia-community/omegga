@@ -5,6 +5,7 @@ import {
   getAppId,
   getSteamGameDir,
   getSteamInstallDir,
+  IS_WINDOWS,
   STEAMCMD_PATH,
 } from '@/softconfig';
 import { readBinaryVersion } from '@omegga/matchers/version';
@@ -13,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import prompts from 'prompts';
 import acfParser from 'steam-acf2json';
+import { installSteamcmdWindows } from './steamcmdWindows';
 
 // Steam EAppState flags (bitmask)
 const STEAM_APP_STATES: Record<number, string> = {
@@ -52,7 +54,8 @@ function decodeAppState(state: number): string[] {
   return flags;
 }
 
-export function steamcmdDownloadSelf() {
+export async function steamcmdDownloadSelf() {
+  if (IS_WINDOWS) return installSteamcmdWindows();
   execSync(path.join(__dirname, '../../tools/install_steamcmd.sh'), {
     stdio: 'inherit',
   });
@@ -64,24 +67,34 @@ export async function steamcmdInteractiveLogin(): Promise<boolean> {
     return false;
   }
 
+  // On Windows, a prompt here leaves node reading the console, which then
+  // swallows the first line typed at steamcmd's Steam Guard prompt. Without a
+  // password steamcmd asks for one itself, with nothing competing for input.
   const password =
     process.env.STEAM_PASSWORD ??
-    (
-      await prompts({
-        type: 'password',
-        name: 'value',
-        message: `Steam password for ${process.env.STEAM_USERNAME}`,
-      })
-    ).value;
+    (IS_WINDOWS
+      ? undefined
+      : (
+          await prompts({
+            type: 'password',
+            name: 'value',
+            message: `Steam password for ${process.env.STEAM_USERNAME}`,
+          })
+        ).value);
 
-  if (!password) {
+  if (!password && !IS_WINDOWS) {
     Logger.error('No password provided.');
     return false;
   }
 
   const result = spawnSync(
     STEAMCMD_PATH,
-    ['+login', process.env.STEAM_USERNAME, password, '+quit'],
+    [
+      '+login',
+      process.env.STEAM_USERNAME,
+      ...(password ? [password] : []),
+      '+quit',
+    ],
     { stdio: 'inherit' },
   );
 

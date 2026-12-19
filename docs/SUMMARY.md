@@ -5,6 +5,7 @@
 - [Setting up]()
   - [Installing](install/README.md)
   - [Linux](install/linux.md)
+  - [Windows](install/windows.md)
   - [Windows (WSL)](install/wsl.md)
   - [Running](running.md)
   - [Troubleshooting](troubleshooting.md)

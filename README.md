@@ -40,7 +40,7 @@ Omegga plugins can do things like:
 
 ## Install
 
-Omegga runs on linux, including the [Windows Subsystem for Linux](docs/install/wsl.md). **Do not install or run it as root**; if `whoami` prints "root", [create a new user](docs/install/linux.md#creating-a-new-user) first.
+Omegga runs on linux (including the [Windows Subsystem for Linux](docs/install/wsl.md)) and [natively on Windows](docs/install/windows.md). **Do not install or run it as root**; if `whoami` prints "root", [create a new user](docs/install/linux.md#creating-a-new-user) first.
 
 Get Omegga on Debian, Ubuntu, Fedora, or Arch with:
 
@@ -50,13 +50,21 @@ curl -fsSL https://omegga.brickadia.dev/install.sh | bash
 
 [Omegga `install.sh` Docs](docs/install/linux.md#quick-setup) | [Omegga `install.sh` Source](tools/install.sh)
 
+On Windows, in PowerShell:
+
+```powershell
+irm https://omegga.brickadia.dev/install.ps1 | iex
+```
+
+[Omegga `install.ps1` Docs](docs/install/windows.md) | [Omegga `install.ps1` Source](tools/install.ps1)
+
 <details>
 <summary>Manual Install for Debian or Ubuntu</summary>
 
 ```sh
 # update what's installed, then install what omegga needs
 sudo apt update && sudo apt upgrade
-sudo apt install curl git build-essential python3 wget tar openssl lib32gcc-s1
+sudo apt install curl git build-essential python3 wget tar lib32gcc-s1
 
 # download nvm
 curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
@@ -91,7 +99,7 @@ Everything below is also published as a book at
 
 | Setting up | |
 | --- | --- |
-| [Installing](docs/install/README.md) | [linux](docs/install/linux.md), [WSL](docs/install/wsl.md), or a [container](docs/containers.md) |
+| [Installing](docs/install/README.md) | [linux](docs/install/linux.md), [Windows](docs/install/windows.md), [WSL](docs/install/wsl.md), or a [container](docs/containers.md) |
 | [Pterodactyl](docs/guides/pterodactyl.md) | running omegga as a Pterodactyl egg |
 | [Running](docs/running.md) | starting a server and keeping it updated |
 | [Configuration](docs/config.md) | `omegga-config.yml`, field by field |

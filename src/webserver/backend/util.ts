@@ -2,13 +2,9 @@ import soft from '@/softconfig';
 import crypto from 'node:crypto';
 import type { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
-import pem from 'pem';
-
-const createCertificate: (
-  options: pem.CertificateCreationOptions,
-) => Promise<pem.CertificateCreationResult> = promisify(pem.createCertificate);
+import { createSelfSignedCertificate } from './selfSigned';
 
 // generate SSL certs for the https server
 export async function getSSLKeys(dataPath: string) {
@@ -23,8 +19,11 @@ export async function getSSLKeys(dataPath: string) {
 
       // make sure the cert is not expired
       if (certData.expires < now) certData = undefined;
+      // and that it parses: an earlier build could write a bad serial
+      else new crypto.X509Certificate(certData.keys.certificate);
     } catch {
-      // nothing to do here - probably bad json
+      // bad json or a certificate that doesn't parse: make a new one
+      certData = undefined;
     }
   }
 
@@ -34,13 +33,16 @@ export async function getSSLKeys(dataPath: string) {
     const days = 360;
     const expires = now + (days / 2) * 24 * 60 * 60 * 1000;
     try {
-      const keys = await createCertificate({ days, selfSigned: true });
+      const keys = createSelfSignedCertificate({
+        days,
+        altNames: ['localhost', '127.0.0.1', os.hostname()],
+      });
       certData = { keys, expires, new: false };
 
       fs.writeFileSync(certsPath, JSON.stringify(certData));
       certData.new = true;
     } catch {
-      // probably missing openssl or something
+      // the data folder can't be written to
     }
   }
 

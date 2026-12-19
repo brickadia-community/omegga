@@ -11,6 +11,8 @@ import prompts from 'prompts';
 import semver from 'semver';
 import { promisify } from 'node:util';
 import { VERSION } from '@/version';
+import { PLATFORM, platformSupport } from '@omegga/plugin/platform';
+import { runSetupScript } from '@omegga/plugin/setupScript';
 
 const exec = promisify(execNonPromise);
 
@@ -203,6 +205,14 @@ function checkPlugin(
       return false;
     }
 
+    if (platformSupport(data.os) === 'unsupported') {
+      plgWarn(
+        plugin,
+        `WARNING - Plugin does not support this platform (${PLATFORM.yellow}, plugin supports ${JSON.stringify(data.os).yellow})`,
+      );
+      return false;
+    }
+
     plgLog(plugin, 'Plugin file', 'OK'.green);
     return true;
   }
@@ -213,6 +223,40 @@ function checkPlugin(
     `WARNING - Plugin is missing plugin file (${soft.PLUGIN_FILE}), this may be a problem in future versions`,
   );
   return true;
+}
+
+/** Whether the omegga config turns on the setup.sh sandbox for Linux. */
+function experimentalSetupSandbox(omeggaPath: string) {
+  const file = config.find(omeggaPath);
+  if (!file) return false;
+  try {
+    return config.read(file)?.omegga?.experimentalSetupSandbox === true;
+  } catch {
+    return false;
+  }
+}
+
+// run a plugin's setup.sh, reporting failures without throwing
+async function runPostInstall(
+  omeggaPath: string,
+  plugin: (IPlugin & { name: string }) | IInstalledPlugin,
+  pluginPath: string,
+) {
+  try {
+    const { exitCode, stdout, stderr } = await runSetupScript(pluginPath, {
+      experimentalSandbox: experimentalSetupSandbox(omeggaPath),
+    });
+    if (exitCode !== 0)
+      plgErr(
+        plugin,
+        'Error running post install script: exit code',
+        String(exitCode),
+      );
+    if (stderr.length) plgErr(plugin, stderr);
+    verboseLog(stdout);
+  } catch (e) {
+    plgErr(plugin, 'Error running post install script:', e);
+  }
 }
 
 // install plugins from a list of plugins
@@ -292,21 +336,7 @@ export async function install(plugins: string[], _options: unknown) {
     const postInstallPath = path.join(pluginPath, soft.PLUGIN_POSTINSTALL);
     if (fs.existsSync(postInstallPath)) {
       plgLog(plugin, 'Running post install script...');
-      try {
-        verboseLog('Changing permission of', postInstallPath);
-        fs.chmodSync(postInstallPath, '0755');
-        verboseLog('Executing bash file');
-        const { stdout, stderr } = await exec(postInstallPath, {
-          cwd: pluginPath,
-          shell: 'bash',
-        });
-
-        if (stderr.length) plgErr(plugin, stderr);
-
-        verboseLog(stdout);
-      } catch (e) {
-        plgErr(plugin, 'Error running post install script:', e);
-      }
+      await runPostInstall(omeggaPath, plugin, pluginPath);
     }
   }
 }
@@ -430,19 +460,7 @@ export async function update(pluginsNames: string[], _options: unknown) {
       const postInstallPath = path.join(plugin.path, soft.PLUGIN_POSTINSTALL);
       if (fs.existsSync(postInstallPath)) {
         plgLog(plugin, 'Running post install script...');
-        try {
-          fs.chmodSync(postInstallPath, '0755');
-          const { stdout, stderr } = await exec(postInstallPath, {
-            cwd: plugin.path,
-            shell: 'bash',
-          });
-
-          if (stderr.length) plgErr(plugin, stderr);
-
-          verboseLog(stdout);
-        } catch (e) {
-          plgErr(plugin, 'Error running post install script:', e);
-        }
+        await runPostInstall(omeggaPath, plugin, plugin.path);
       }
 
       plgLog(plugin, 'Updated!'.green);

@@ -1,10 +1,11 @@
 # Installing Omegga
 
-Omegga runs on linux. Pick the one that matches where you are starting from:
+Omegga runs on Linux and Windows. Pick the one that matches where you are starting from:
 
 | | |
 | --- | --- |
 | [Linux](linux.md) | a linux machine or VPS you already have a shell on |
+| [Windows](windows.md) | Windows 10 (1809+) or 11, natively |
 | [Windows (WSL)](wsl.md) | Windows, through the Windows Subsystem for Linux |
 | [Containers](../containers.md) | docker or podman, with node and omegga already in the image |
 | [Pterodactyl / Pelican](../guides/pterodactyl.md) | a game server panel, running the published image from an egg |
@@ -13,6 +14,14 @@ Neither the container image nor the panel needs node on the host, since both run
 the published image. Linux and WSL are the same install once you have a shell,
 so the WSL page is just the extra steps to get one.
 
+On Windows, in PowerShell:
+
+```powershell
+irm https://omegga.brickadia.dev/install.ps1 | iex
+```
+
+See [Installing on Windows](windows.md) for what it does.
+
 Get Omegga on Debian, Ubuntu, Fedora, or Arch with:
 
 ```sh
@@ -20,9 +29,8 @@ curl -fsSL https://omegga.brickadia.dev/install.sh | bash
 ```
 
 This script will ask before installing anything, and refuses to install
-omegga as root. [Read what it does](linux.md#quick-setup). Windows users need
-[WSL](wsl.md) first: this script will not run on windows, and omegga
-is not supported on Windows.
+omegga as root. [Read what it does](linux.md#quick-setup). It does not run on
+Windows; use the PowerShell script above there.
 
 <font size="5" color="red">Do not install omegga or run brickadia/omegga as root/superuser</font>:
 

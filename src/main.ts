@@ -332,12 +332,17 @@ program
     }
 
     if (!fs.existsSync(STEAMCMD_PATH)) {
-      Logger.errorp(
-        'SteamCMD is not installed. Run',
-        'omegga'.yellow,
-        'first to set it up.',
-      );
-      process.exit(1);
+      // asking to log in is consent to download steamcmd
+      Logger.logp('Downloading SteamCMD...');
+      try {
+        await steamcmdDownloadSelf();
+      } catch (err) {
+        Logger.errorp('Error setting up SteamCMD:', err);
+      }
+      if (!fs.existsSync(STEAMCMD_PATH)) {
+        Logger.errorp('Failed to setup SteamCMD. Exiting...');
+        process.exit(1);
+      }
     }
 
     Logger.logp('Logging in to Steam interactively...');
@@ -716,7 +721,7 @@ async function setupSteam(config: config.IConfig, forceUpdate = false) {
     }
 
     try {
-      steamcmdDownloadSelf();
+      await steamcmdDownloadSelf();
       if (!fs.existsSync(STEAMCMD_PATH)) {
         Logger.errorp('Failed to setup SteamCMD. Exiting...');
         process.exit(1);

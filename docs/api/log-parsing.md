@@ -15,6 +15,31 @@ It's important to note that some console commands will take longer to run when t
 |Log Chunk|A block of logs that match the same pattern with incremental indices|
 |Log Array|A LogChunk with items after each matched chunk line|
 
+## Text players control
+
+Chat, names and echoed commands land in the log, and a player can write text that
+looks like a log line of another category. A message with line breaks in it is
+also printed as several lines: the first has the `Category: ` (and on stdout the
+`[date][counter]` prefix), and the rest are bare text, which can say anything.
+
+A function pattern is called as `pattern(line, match, info)`:
+
+- `match` is the line's `Category: data` match (`match.groups.generator` and
+  `match.groups.data`), or null when the line is not a log line of its own: a later
+  line of a message, or, with the remote console, text that names a category its
+  message wasn't logged in. Check `match.groups.generator` rather than matching
+  `line` to know a line's category.
+- `info` is a [`LogLineInfo`](types.md#loglineinfo): `continuation` for a later line of a
+  message, and with the remote console the message's `category` (`None` for none)
+  and the `execution` number of the console request that logged it (0 for none:
+  a request's lines are the server's, never a player's).
+
+A `RegExp` pattern is matched against the text of every line, later lines of a
+message included. Anchor it (`^`) and match from the category, or use a function
+pattern, when a player's text could reach the lines it looks at.
+
+`watchLogChunk` and `watchLogArray` skip the later lines of a message.
+
 ## Watch Log Chunk
 
 When running console commands, it's helpful to be able to parse large blocks of uniform data. The `Omegga.watchLogChunk(cmd, pattern, options)` method does just that.

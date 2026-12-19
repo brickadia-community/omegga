@@ -35,7 +35,7 @@ All plugins are located in a `plugins` directory where you are running Omegga:
 - `plugins/myPlugin` - plugin folder (required)
 - `plugins/myPlugin/doc.json` - plugin information (required)
 - `plugins/myPlugin/plugin.json` - plugin version information, validated with `omegga check` (optional, for now)
-- `plugins/myPlugin/setup.sh` - plugin setup script, run after installed by `omegga install` (optional)
+- `plugins/myPlugin/setup.sh` - plugin setup script, run after installed by `omegga install` (optional). On Windows, which has no bash, it runs in a built-in bash sandbox: its own commands (`cp`, `rm`, `mkdir`, `sed` and the like) work inside the plugin folder, and any other program on `PATH` runs as itself from there. Writes outside the plugin folder (such as `../../data`) don't reach the disk, and a program run by path (`./target/release/x`) isn't found; call programs by name. This is not a security boundary: those programs run natively with full access.
 - `plugins/myPlugin/disable.omegga` - empty file only present if the plugin should be disabled (optional)
 
 Every plugin requires a `doc.json` file to document which briefly describes the plugin and its commands.
@@ -232,9 +232,17 @@ effect on the next server start; reloading the plugin alone doesn't relaunch the
 - `wrapper` is an executable inside the plugin directory. Omegga runs it as
   `<wrapper> <game command...>` and it must `exec` the command it is given (after any setup).
   With several plugins, the first-loaded plugin's wrapper is outermost.
+  It can also be one per system, keyed by node `process.platform` name (`windows`, or
+  `win32`, for Windows):
+  `"wrapper": { "linux": "bin/run.sh", "windows": "bin/run.exe" }`. A system without
+  an entry runs no wrapper, while `args` and `env` still apply. On Windows a wrapper
+  must be an `.exe` or `.com`: a `.cmd` or `.bat` file would need `cmd.exe` to run it.
 - `args` are appended to the game's command line.
 - `env` is added to the game's environment (and its wrappers'). On a conflict, the
   later-loaded plugin wins.
+- `crashReports: false` launches the game with crash reporting off, as a plugin that
+  changes the game should, so its crashes don't reach Brickadia. Omegga adds the switch
+  for the exact game binary, as `server.crashreports: false` does.
 - `${pluginDir}` and `${dataDir}` (omegga's `data` directory) are expanded in `args` and `env`.
 
 A wrapper runs native code next to the game, so `launch` is ignored for safe (`node_safe`)
@@ -289,7 +297,8 @@ This is an example `plugin.json`, located inside a plugin folder. The plugin fil
   },
   "loadPriority": 0,
   "loadBefore": ["pluginToLoadAfterThis"],
-  "loadAfter": ["pluginToLoadBeforeThis"]
+  "loadAfter": ["pluginToLoadBeforeThis"],
+  "os": ["linux", "windows"]
 }
 ```
 
@@ -305,6 +314,7 @@ This is an example `plugin.json`, located inside a plugin folder. The plugin fil
 - `loadPriority` - optional, numeric priority for load order (lower/negative numbers load earlier, higher/positive numbers load later, undefined loads in the middle)
 - `loadBefore` - optional, array of plugin names that should load after this plugin
 - `loadAfter` - optional, array of plugin names that should load before this plugin
+- `os` - optional (omegga 1.24.0+), the systems the plugin runs on: `linux` or `windows` (`win32` works too, as in npm). `!name` excludes one, as in npm's `os` field. Omegga skips a plugin that excludes the system it runs on, `omegga install` refuses it, and on Windows omegga warns about a plugin without this field. At run time, `Omegga.platform` says which system omegga is on (`linux` or `windows`), in every plugin format.
 
 **Note:** Omegga will automatically resolve the correct load order based on dependencies, `loadPriority`, `loadBefore`, and `loadAfter` constraints. If there's a cyclic dependency or conflicting constraints, plugins may fail to load.
 
@@ -367,6 +377,44 @@ endpoint is enabled, so no guards are needed.
 
 [Plugin metrics](../metrics.md#plugin-metrics) covers the full API, the RPC
 `metrics` notification, and the per-plugin limits.
+
+## Remote Console
+
+When omegga talks to the game through its remote console (always on Windows, and on
+Linux with a game build that has it; see `server.console` in the [config](../config.md)),
+plugins can wait for what the game answers instead of watching the log for it:
+
+- `Omegga.execCommand(command)` runs a console command and resolves with
+  `{ status, value, lines }`: `status` is `ok`, `failed` (an unknown command),
+  `unavailable` or `unknownVerb`, and `lines` are the log lines the command caused.
+  Unlike `writeln`, nothing else's output is mixed in. `lineInfo` says where each
+  line came from: `continuation` is set on the later lines of a message with line
+  breaks, which are text of that message (see [Log parsing](../api/log-parsing.md#text-players-control)).
+- `Omegga.evalLuau(script)` runs a Luau script in the game. `value` is the
+  lines it printed, then its return values separated by tabs, so `print("hi") return 1, 2`
+  gives `"hi\n1\t2"`. A script that raises an error answers `failed`, with the error at the
+  end of `value`.
+- `Omegga.getInstanceInfo()` resolves with the game's state: `state` is
+  `starting`, `menu`, `loading` or `world`, with the world file, game port and
+  player count once a world is up.
+- `Omegga.getConsoleCompletions(text, offset)` lists the console commands and variables
+  whose names contain every word of `text`, with their values and help text, 100 at a
+  time.
+
+With the stdio console (older game builds on
+Linux), or while the server is not running, each of these rejects at once with an error
+saying so. Check `Omegga.consoleMode` first if a plugin should work without them.
+
+```js
+const { status, lines } = await Omegga.execCommand('br.Server.Status');
+const { value } = await Omegga.evalLuau('return 1 + 1'); // '2'
+```
+
+All three plugin formats have them: [JSON RPC plugins](jsonrpc.md) call them by the same
+names. Safe plugins reach them through their worker like everything else, and need nothing
+in `access.json`, which only lists the node modules a plugin can `require`. A safe plugin
+could already send the game any console command, and a Luau script runs inside the game,
+so neither reaches past what the game itself allows.
 
 ## What plugins can reach
 

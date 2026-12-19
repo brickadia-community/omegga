@@ -7,6 +7,7 @@ on:
       - "docs/**"
       - book.toml
       - tools/install.sh
+      - tools/install.ps1
       - .github/workflows/docs.yml
   workflow_dispatch:
 
@@ -37,6 +38,7 @@ jobs:
         run: |
           mdbook build
           cp tools/install.sh book/install.sh
+          cp tools/install.ps1 book/install.ps1
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

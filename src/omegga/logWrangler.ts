@@ -4,11 +4,176 @@ The wrapper combines the things looking at or waiting for logs with the actual s
 
 import Omegga from './server';
 
-import { type IMatcher, type IWatcher, type LogWrangling } from '@/plugin';
+import {
+  type IMatcher,
+  type IWatcher,
+  type LogLineInfo,
+  type LogWrangling,
+  type OmeggaLike,
+} from '@/plugin';
 import Logger from '@/logger';
+import { AnswerStatus } from '@brickadia/remoteConsole';
+import { type CapturedOutput } from '@brickadia/remoteTransport';
+import { parseLogLine } from './logLine';
 
-const GENERIC_LINE_REGEX =
-  /^(\[(?<date>\d{4}\.\d\d.\d\d-\d\d.\d\d.\d\d:\d{3})\]\[\s*(?<counter>\d+)\])?(?<generator>\w+): (?<data>.+)$/;
+// the most a remote watchLogChunk waits for its command's answer. The answer
+// is exact, so this only matters when the game thread is busy or hung
+const MIN_CAPTURE_TIMEOUT = 10_000;
+
+/** run a watcher pattern on one line, as handleLog does */
+function matchLine<T>(
+  pattern: IWatcher<T>['pattern'],
+  line: string,
+  info?: LogLineInfo,
+) {
+  return (
+    pattern instanceof RegExp
+      ? line.match(pattern)
+      : pattern(line, parseLogLine(line, info), info)
+  ) as T | null | undefined;
+}
+
+/** a command's lines, each with where it came from */
+const outputLines = ({
+  lines,
+  lineInfo,
+}: {
+  lines: string[];
+  lineInfo?: LogLineInfo[];
+}) => lines.map((line, i) => ({ line, info: lineInfo?.[i] }));
+
+/** a command's answer, or null when it takes longer than `ms` */
+async function answerWithin<T>(
+  answer: Promise<T>,
+  ms: number,
+): Promise<T | null> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      answer,
+      new Promise<null>(resolve => {
+        timer = setTimeout(() => resolve(null), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Run a command and resolve the first line `pattern` matches, like
+ * `addWatcher` with an `exec` that writes the command. Rejects when nothing
+ * matches within `timeoutDelay`.
+ *
+ * With the remote console only the lines the command logged are matched, so
+ * it rejects as soon as the command answers without a match. Use it for
+ * commands that log their output before they answer, like `GetAll`.
+ */
+export async function watchCommand<T = RegExpMatchArray>(
+  omegga: Pick<
+    OmeggaLike,
+    'consoleMode' | 'execCommand' | 'addWatcher' | 'writeln'
+  >,
+  cmd: string,
+  pattern: IWatcher<T>['pattern'],
+  { timeoutDelay = 50 }: { timeoutDelay?: number } = {},
+): Promise<T[]> {
+  if (omegga.consoleMode !== 'remote')
+    return omegga.addWatcher<T>(pattern, {
+      exec: () => omegga.writeln(cmd),
+      timeoutDelay,
+    });
+
+  const output = await answerWithin(
+    omegga.execCommand(cmd),
+    Math.max(timeoutDelay, MIN_CAPTURE_TIMEOUT),
+  );
+  if (!output) throw new Error(`no answer to ${cmd}`);
+  for (const { line, info } of outputLines(output)) {
+    const match = matchLine(pattern, line, info);
+    if (match) return [match];
+  }
+  throw new Error(`no output of ${cmd} matched`);
+}
+
+/**
+ * Run a command whose result is logged after it answers, like a world save,
+ * and resolve the first line `pattern` matches. Rejects when nothing matches
+ * within `timeoutDelay`.
+ *
+ * With the remote console the answer can settle it sooner: a failed answer
+ * resolves with no match, and a match among the lines the command logged
+ * (an error it reported right away) resolves at once.
+ */
+export async function watchCommandResult<T = RegExpMatchArray>(
+  omegga: Pick<
+    OmeggaLike,
+    'consoleMode' | 'execCommand' | 'addWatcher' | 'writeln'
+  >,
+  cmd: string,
+  pattern: IWatcher<T>['pattern'],
+  { timeoutDelay = 50 }: { timeoutDelay?: number } = {},
+): Promise<T[]> {
+  if (omegga.consoleMode !== 'remote')
+    return omegga.addWatcher<T>(pattern, {
+      exec: () => omegga.writeln(cmd),
+      timeoutDelay,
+    });
+
+  // the result is not tagged with the command, so the log is watched too
+  let settled = false;
+  const watched = omegga.addWatcher<T>(
+    (line, _match, info) =>
+      settled ? undefined : matchLine(pattern, line, info),
+    { timeoutDelay },
+  );
+  // a watcher settled by the answer still times out later
+  watched.catch(() => {});
+
+  const answered = omegga.execCommand(cmd).then(
+    (output): T[] | null => {
+      if (output.status !== 'ok') {
+        Logger.verbose('Command', cmd, 'failed:', output.status, output.value);
+        return [];
+      }
+      for (const { line, info } of outputLines(output)) {
+        const match = matchLine(pattern, line, info);
+        if (match) return [match];
+      }
+      return null;
+    },
+    (err: Error): T[] => {
+      Logger.verbose('Command', cmd, 'failed:', err.message);
+      return [];
+    },
+  );
+
+  const result = await Promise.race([watched, answered]);
+  if (result) {
+    settled = true;
+    return result;
+  }
+  return watched;
+}
+
+/** whether a match starts a log chunk, for watchLogChunk's `first` option */
+function isFirstMatch<T>(
+  first: 'index' | ((match: T) => boolean) | undefined,
+  match: T,
+) {
+  // without a first parameter, it doesn't matter
+  if (!first) return true;
+  // if it's a function, use that function to match
+  if (typeof first === 'function') return first(match);
+  // if it's 'index', use the index capture group
+  return (
+    first === 'index' &&
+    typeof match === 'object' &&
+    match !== null &&
+    'groups' in match &&
+    (match as unknown as RegExpMatchArray).groups?.index === '0'
+  );
+}
 
 class LogWrangler implements LogWrangling {
   // list of patterns and callbacks watching the brickadia logs in general
@@ -18,6 +183,8 @@ class LogWrangler implements LogWrangling {
   #watchers: IWatcher<unknown>[] = [];
 
   exec: (cmd: string) => void;
+  /** run a command and collect its output, with the remote console */
+  execCapture: (cmd: string) => Promise<CapturedOutput>;
   getPlayer: Omegga['getPlayer'];
   getVersion: () => number;
   omegga: Omegga;
@@ -26,6 +193,7 @@ class LogWrangler implements LogWrangling {
   constructor(omegga: Omegga) {
     // passthru functions
     this.exec = cmd => omegga.writeln(cmd);
+    this.execCapture = cmd => omegga.execCapture(cmd);
     this.getPlayer = (arg: string) => omegga.getPlayer(arg);
     this.getVersion = () => omegga.version;
 
@@ -60,7 +228,7 @@ class LogWrangler implements LogWrangling {
     // return a function to remove this matcher from the list of matchers
     return () => {
       const index = this.#matchers.indexOf(matcher);
-      if (index > -1) this.#matchers.splice(index, 0);
+      if (index > -1) this.#matchers.splice(index, 1);
     };
   }
 
@@ -150,6 +318,7 @@ class LogWrangler implements LogWrangling {
   // first is a function or 'index' for the index capture group that determines if this is match is the first log
   // last is a function that determines if this match is the last log (and can terminate early)
   // aftermatch delay is borrowed from addWatcher
+  // with the remote console, the chunk comes from the lines the command logged instead
   watchLogChunk<T = RegExpMatchArray>(
     cmd: string,
     pattern: IWatcher<T>['pattern'],
@@ -165,16 +334,25 @@ class LogWrangler implements LogWrangling {
       timeoutDelay?: number;
     } = {},
   ): Promise<T[]> {
+    if (this.omegga.consoleMode === 'remote')
+      return this.#captureLogChunk(cmd, pattern, {
+        first,
+        last,
+        timeoutDelay,
+      });
+
     // we're focused on the counter part of this, the rest will be passed to the pattern matcher
     const logLineRegExp =
-      /\[(?<date>\d{4}\.\d\d.\d\d-\d\d.\d\d.\d\d:\d{3})\]\[\s*(?<counter>\d+)\](?<rest>.*)$/;
+      /^\[(?<date>\d{4}\.\d\d.\d\d-\d\d.\d\d.\d\d:\d{3})\]\[\s*(?<counter>\d+)\](?<rest>.*)$/;
 
     // keep track of the current log line
     let currentCounter: number | string = -1;
 
     // create the
     return this.addWatcher<T>(
-      (line: string, _match: RegExpMatchArray | null) => {
+      (line: string, _match: RegExpMatchArray | null, info?: LogLineInfo) => {
+        // a later line of a message is part of it, never a chunk line
+        if (info?.continuation) return;
         const logLineMatch = line.match(logLineRegExp);
         if (!logLineMatch?.groups) return;
 
@@ -182,10 +360,7 @@ class LogWrangler implements LogWrangling {
         const { counter, rest } = logLineMatch.groups;
 
         // run the regular pattern matcher
-        const match =
-          pattern instanceof RegExp
-            ? rest.match(pattern)
-            : pattern(rest, rest.match(GENERIC_LINE_REGEX));
+        const match = matchLine(pattern, rest, info);
 
         // end the watcher early if there is no match and the match has started (log chunks are uninterrupted)
         // this usually means that two commands were run so quickly that the output occured on the same counter
@@ -197,23 +372,7 @@ class LogWrangler implements LogWrangling {
         if (!match) return;
 
         // determine if this is the first log in the chunk
-        let isFirst = false;
-
-        // if there is a first parameter
-        if (first) {
-          // if it's a function, use that function to match
-          if (typeof first === 'function') isFirst = first(match as T);
-          // if it's 'index', use the index capture group
-          else if (
-            first === 'index' &&
-            typeof match === 'object' &&
-            'groups' in match
-          )
-            isFirst = (match as RegExpMatchArray).groups?.index === '0';
-        } else {
-          // otherwise, it doesn't matter
-          isFirst = true;
-        }
+        const isFirst = isFirstMatch(first, match as T);
 
         // assign counter if it's not set and it's the first, or no first function is set
         if (currentCounter === -1 && isFirst) {
@@ -245,6 +404,115 @@ class LogWrangler implements LogWrangling {
         afterMatchDelay,
       },
     );
+  }
+
+  /**
+   * watchLogChunk over the lines a command logged, by its execution number.
+   * The chunk is the same: from the first match, every match up to the first
+   * line that doesn't match, or up to `last`.
+   */
+  async #captureLogChunk<T>(
+    cmd: string,
+    pattern: IWatcher<T>['pattern'],
+    {
+      first,
+      last,
+      timeoutDelay,
+    }: {
+      first?: 'index' | ((match: T) => boolean);
+      last?: IWatcher<T>['last'];
+      timeoutDelay: number;
+    },
+  ): Promise<T[]> {
+    // with `last`, lines logged outside any request are kept from when the
+    // command is sent: a chunk's closing line can come from another thread
+    // (a save finishing), after the answer or in the same read as it
+    const live: T[] = [];
+    let onLive: (() => void) | null = null;
+    const stopLive = last
+      ? this.addMatcher<undefined>(
+          (line, _match, info) => {
+            if (info?.execution !== 0 || info.continuation) return undefined;
+            const match = matchLine(pattern, line, info);
+            if (match) {
+              live.push(match);
+              onLive?.();
+            }
+            return undefined;
+          },
+          () => undefined,
+        )
+      : undefined;
+
+    try {
+      let output: CapturedOutput | null;
+      try {
+        output = await answerWithin(
+          this.execCapture(cmd),
+          Math.max(timeoutDelay, MIN_CAPTURE_TIMEOUT),
+        );
+      } catch (err) {
+        Logger.verbose('Command', cmd, 'failed:', (err as Error).message);
+        output = null;
+      }
+      if (!output) {
+        Logger.verbose('Watcher for', cmd, 'got no answer');
+        return [];
+      }
+
+      const matches: T[] = [];
+      let ended = false;
+      for (const { line, info } of outputLines(output)) {
+        // a later line of a message is part of it, as on stdout, where a
+        // chunk only ever has prefixed lines
+        if (info?.continuation) continue;
+        const match = matchLine(pattern, line, info);
+
+        // log chunks are uninterrupted
+        if (!match) {
+          if (matches.length) {
+            ended = true;
+            break;
+          }
+          continue;
+        }
+        if (!matches.length && !isFirstMatch(first, match)) continue;
+
+        matches.push(match);
+        if (last?.(match)) {
+          ended = true;
+          break;
+        }
+      }
+      if (!last || ended || output.status !== AnswerStatus.Ok) return matches;
+
+      // the chunk is still open: take the rest from the live log, as on
+      // stdout, up to `last` or timeoutDelay
+      const rest: T[] = [];
+      let started = matches.length > 0;
+      let next = 0;
+      await new Promise<void>(resolve => {
+        const done = () => {
+          clearTimeout(timer);
+          onLive = null;
+          resolve();
+        };
+        const timer = setTimeout(done, timeoutDelay);
+        onLive = () => {
+          while (next < live.length) {
+            const match = live[next++];
+            if (!started && !isFirstMatch(first, match)) continue;
+            started = true;
+            rest.push(match);
+            if (last(match)) return done();
+          }
+        };
+        onLive();
+      });
+      return [...matches, ...rest];
+    } finally {
+      stopLive?.();
+    }
   }
 
   // get a chunked array from the log
@@ -297,10 +565,14 @@ class LogWrangler implements LogWrangling {
     return array;
   }
 
-  // check all the matchers against this line
-  handleLog(line: string) {
-    // generic match the log
-    const logMatch = line.match(GENERIC_LINE_REGEX);
+  /**
+   * Check all the matchers against this line. Function patterns get its
+   * `Category: data` match, which `info` makes sure the line really is: a
+   * later line of a message, or a remote console line whose text names
+   * another category, gets none. Without `info`, the text alone decides.
+   */
+  handleLog(line: string, info?: LogLineInfo) {
+    const logMatch = parseLogLine(line, info);
 
     // pattern matcher handlers
     const patternMatchers = [
@@ -363,7 +635,7 @@ class LogWrangler implements LogWrangling {
           const match =
             matcher.pattern instanceof RegExp
               ? line.match(matcher.pattern)
-              : matcher.pattern(line, logMatch);
+              : matcher.pattern(line, logMatch, info);
 
           // if there's  match, handle it for this type of matcher
           if (match)

@@ -50,7 +50,8 @@ export default class MetricsServer {
     this.omegga = omegga;
     this.config = config;
     this.bind = config.bind || METRICS_DEFAULTS.bind;
-    this.port = config.port || METRICS_DEFAULTS.port;
+    // ?? rather than ||: port 0 asks the OS for a free port
+    this.port = config.port ?? METRICS_DEFAULTS.port;
     this.path = config.path || METRICS_DEFAULTS.path;
   }
 

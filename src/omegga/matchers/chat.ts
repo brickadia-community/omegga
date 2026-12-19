@@ -36,9 +36,20 @@ const chat: MatchGenerator<{
   const sanitizeName = (name: string) =>
     name.toString().replace(/&und;/g, '_').replace(/&scl;/g, ';');
 
+  // a display name can hold `: `, so with the sender known the name is read
+  // up to the sender's own display name rather than to the first `: `
+  const splitSender = (id: string, name: string, message: string) => {
+    const displayName = omegga.players.find(p => p.id === id)?.displayName;
+    const text = `${name}: ${message}`;
+    for (let i = text.indexOf(': '); i !== -1; i = text.indexOf(': ', i + 1))
+      if (sanitizeName(text.slice(0, i)) === displayName)
+        return { name: text.slice(0, i), message: text.slice(i + 2) };
+    return { name, message };
+  };
+
   return {
     // listen for chat messages
-    pattern(_line, logMatch) {
+    pattern(_line, logMatch, info) {
       // line is not generic console log
       if (!logMatch?.groups) return;
 
@@ -46,13 +57,22 @@ const chat: MatchGenerator<{
       // check if log is a chat log
       if (generator !== 'LogChat') return;
 
+      // a line a console request logged is a broadcast, which can say
+      // anything, and never a player's own chat, kick or ban
+      if (info?.execution) return;
+
       // match the chat log to the chat message pattern
       const chatMatch = data.match(chatRegExp);
       const kickMatch = data.match(kickRegExp);
       const banMatch = data.match(banRegExp);
 
       if (chatMatch?.groups) {
-        let { userId: id, name, message } = chatMatch.groups;
+        const { userId: id } = chatMatch.groups;
+        let { name, message } = splitSender(
+          id,
+          chatMatch.groups.name,
+          chatMatch.groups.message,
+        );
 
         name = sanitizeName(name);
         message = sanitizeMsg(message);

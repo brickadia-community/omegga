@@ -4,8 +4,8 @@ import path from 'node:path';
 
 import * as file from '../util/file';
 
-import { CONFIG_SAVED_DIR } from '@/softconfig';
-const CONFIG_PATH = 'Config/LinuxServer';
+import { CONFIG_SAVED_DIR, IS_WINDOWS } from '@/softconfig';
+const CONFIG_PATH = IS_WINDOWS ? 'Config/WindowsServer' : 'Config/LinuxServer';
 const SERVER_SETTINGS = 'GameUserSettings.ini';
 
 // Function that writes config
