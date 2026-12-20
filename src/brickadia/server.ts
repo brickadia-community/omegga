@@ -30,6 +30,7 @@ import { type IConfig } from '@config/types';
 import { type LaunchOptions } from '@omegga/launch';
 import { StdoutLineTracker } from '@omegga/logLine';
 import { readBinaryVersion } from '@omegga/matchers/version';
+import { cpuNotice, missingCpuFlags } from '@util/cpu';
 import { checkWsl } from '@util/wsl';
 import 'colors';
 import {
@@ -927,6 +928,15 @@ export default class BrickadiaServer extends EventEmitter {
     }
   }
 
+  /** The game hit an instruction the CPU doesn't have: say why, when it can be told. */
+  #explainIllegalInstruction() {
+    const cpu = cpuNotice(missingCpuFlags());
+    Logger.error(
+      cpu ??
+        'The game crashed with an illegal instruction (SIGILL). This usually means the CPU is missing an instruction set the game needs.',
+    );
+  }
+
   /** The game could not be started: stop as if it had exited. */
   spawnErrorListener(err: Error) {
     Logger.error('Could not start the game server:', err.message);
@@ -938,6 +948,7 @@ export default class BrickadiaServer extends EventEmitter {
     Logger.verbose('Exit listener fired');
     const transport = this.#transport;
     if (!transport) {
+      if (signal === 'SIGILL') this.#explainIllegalInstruction();
       this.emit('closed', code, signal);
       this.cleanup();
       return;
@@ -949,6 +960,7 @@ export default class BrickadiaServer extends EventEmitter {
       : this.#reportEarlyExit(child, code, signal);
     // the last log lines (LogExit) can still be on their way
     Promise.all([transport.waitClosed(1000), early]).then(() => {
+      if (signal === 'SIGILL') this.#explainIllegalInstruction();
       // a launch wrapper that exited while its game still runs: the game
       // would keep the server's ports with nothing left to stop it. Its
       // console still being connected means the pid is still the game's

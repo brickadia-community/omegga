@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.24.2 - 2026-12-19
+
+### Fixes
+
+- When the game crashes with an illegal instruction (SIGILL), say if the CPU lacks AVX2, which the game needs
+
 ## 1.24.1 - 2026-12-19
 
 ### Fixes
