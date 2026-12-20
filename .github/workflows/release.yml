@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   release:
-    name: Publish to npm and GitHub
+    name: Stage on npm, draft on GitHub
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -76,7 +76,7 @@ jobs:
             npm stage publish
           fi
 
-      - name: Publish GitHub release
+      - name: Draft the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
@@ -88,16 +88,11 @@ jobs:
               --title "$TAG" \
               --notes-file release-notes.md
           else
+            # a draft until the Announce workflow publishes it, which
+            # `just release` runs once the staged npm package is live
             gh release create "$TAG" \
               --repo "${{ github.repository }}" \
               --title "$TAG" \
+              --draft \
               --notes-file release-notes.md
           fi
-
-      # last, so it links a release that exists. the script no-ops without the
-      # secret, and a webhook outage must not fail an already-shipped release
-      - name: Announce on Discord
-        continue-on-error: true
-        env:
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-        run: node tools/discord-release.mjs "${{ github.event.inputs.tag || github.ref_name }}"

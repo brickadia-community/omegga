@@ -156,11 +156,11 @@ pages under `docs/api` are generated from the JSDoc in `src/`; run
     panel.
 4. **Linters**: `just check`
 5. **Commit**: Ensure everything is pushed
-6. **Tag**: `just tag` pushes `v<version>` and builds the ghcr image and npm releases
-7. **Approve the npm release**: A developer with npm access must do the following:
-
-    ```sh
-    npm stage list omegga    # find the stage-id
-    npm stage download <id>  # optional, inspect the tarball before approving
-    npm stage approve <id>   # prompts for an OTP, then publishes
-    ```
+6. **Tag**: `just tag` pushes `v<version>`, which builds the ghcr image, stages the npm
+    release, and drafts the GitHub release
+7. **Release**: `just release`, by a developer with npm access and `gh` logged in. It waits
+    for the Release run, approves the staged npm release (npm opens its login or 2FA link),
+    waits until npm serves the new version, then runs the Announce workflow, which publishes
+    the GitHub release and posts to Discord. It is safe to stop and run again. To inspect
+    the tarball first, `npm stage list omegga` gives the stage id and
+    `npm stage download <id>` downloads it.

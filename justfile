@@ -63,6 +63,10 @@ notes *ARGS:
 notes *ARGS:
     & {{ GIT_BASH }} tools/release-notes.sh {{ ARGS }}
 
+# After `just tag`: wait for CI, approve the staged npm release, then announce it
+release *ARGS:
+    node tools/release.mjs {{ ARGS }}
+
 # Announce a release to DISCORD_WEBHOOK_URL (`just announce --dry-run` to preview)
 announce *ARGS:
     node tools/discord-release.mjs {{ ARGS }}
