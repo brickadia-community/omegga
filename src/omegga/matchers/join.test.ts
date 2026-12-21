@@ -154,6 +154,44 @@ describe('the join matcher', () => {
       });
     });
 
+    for (const [what, userName, displayName] of [
+      ['a user name with a space', 'Test User', 'Test User'],
+      ['a user name with parentheses', 'TestUser (Long Na', 'Tester'],
+      ['both names with parentheses', 'Test (User)', 'Test (Player)'],
+    ] as const) {
+      it(`reads ${what}`, () => {
+        const lines = [
+          `LogGameMode: Auth payload valid: user ${userName} (${displayName}), id ${ID}, handle ${HANDLE}.`,
+          `LogNet: Join succeeded: ${displayName}`,
+          STATE_LINE.replace('= test_player', `= ${userName}`),
+          OWNER_LINE,
+        ];
+        const { joined, written } = run(lines.map(l => stdout(l)));
+        expect(written).toEqual([
+          'GetAll BRPlayerState UserName',
+          `GetAll BRPlayerState Owner Name=${STATE}`,
+        ]);
+        expect(joined).toHaveLength(1);
+        expect(joined[0]).toMatchObject({
+          name: userName,
+          displayName,
+          id: ID,
+          controller: CONTROLLER,
+        });
+      });
+    }
+
+    it('waits for the join of the display name the line ends with', () => {
+      const { joined, written } = run(
+        [
+          `LogGameMode: Auth payload valid: user TestUser (Long Na (Tester), id ${ID}, handle ${HANDLE}.`,
+          'LogNet: Join succeeded: Long Na',
+        ].map(l => stdout(l)),
+      );
+      expect(joined).toHaveLength(0);
+      expect(written).toEqual([]);
+    });
+
     it('ignores the line from any other category', () => {
       const forged = joinLines('Test Player').map(l =>
         l.startsWith('LogGameMode: ') ? l.replace('LogGameMode', 'LogChat') : l,

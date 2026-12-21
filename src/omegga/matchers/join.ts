@@ -10,11 +10,25 @@ const join: MatchGenerator<Player> = omegga => {
   //   LogNet: Join succeeded: <DisplayName>
   // or, on newer builds, one line in place of the LogServerList block:
   //   LogGameMode: Auth payload valid: user <UserName> (<DisplayName>), id <UserId>, handle <HandleId>.
+  // Either name in that line may have spaces and parentheses in it, so the
+  // line keeps both as one `Names` text, split once `Join succeeded` gives
+  // the display name.
   // Grouping by the block rather than the frame counter works without the
   // `[date][counter]` prefix, which remote console lines don't have.
   type JoinFields = Partial<
-    Record<'UserName' | 'UserId' | 'DisplayName' | 'HandleId', string>
+    Record<'UserName' | 'UserId' | 'DisplayName' | 'HandleId' | 'Names', string>
   >;
+  // the user name of a block for the display name `Join succeeded` logged,
+  // or null when the block is someone else's
+  const userNameFor = (j: JoinFields, displayName: string) => {
+    if (j.UserId == null) return null;
+    if (j.Names == null)
+      return j.DisplayName === displayName ? (j.UserName ?? null) : null;
+    const suffix = ` (${displayName})`;
+    if (!j.Names.endsWith(suffix) || j.Names.length === suffix.length)
+      return null;
+    return j.Names.slice(0, -suffix.length);
+  };
   const userJoinInfo: JoinFields[] = [];
   const MAX_PENDING_JOINS = 32;
   const startBlock = () => {
@@ -67,10 +81,10 @@ const join: MatchGenerator<Player> = omegga => {
           joinData[field] = match.groups.value;
 
           // newer builds log the whole block as one line. The ids end the
-          // line, so a display name with parentheses in it still parses
+          // line, so names with parentheses or commas in them still parse
         } else if (generator === 'LogGameMode') {
           const match = data.match(
-            /^Auth payload valid: user (?<UserName>\S+) \((?<DisplayName>.*)\), id (?<UserId>[0-9a-fA-F-]{36}), handle (?<HandleId>[0-9a-fA-F-]{36})\.$/,
+            /^Auth payload valid: user (?<Names>.+\)), id (?<UserId>[0-9a-fA-F-]{36}), handle (?<HandleId>[0-9a-fA-F-]{36})\.$/,
           );
           if (!match?.groups) return;
           Object.assign(startBlock(), match.groups);
@@ -83,30 +97,23 @@ const join: MatchGenerator<Player> = omegga => {
           // the newest block for this player
           // TODO: [BRICKADIA] display name used here instead of username...
           // (a reverse find: the frontend's lib predates Array.findLast)
+          const displayName = match?.[1];
           const joinData =
-            match &&
-            [...userJoinInfo]
-              .reverse()
-              .find(
-                (
-                  j,
-                ): j is Required<
-                  Pick<JoinFields, 'UserName' | 'UserId' | 'DisplayName'>
-                > =>
-                  j.DisplayName === match[1] &&
-                  j.UserName != null &&
-                  j.UserId != null,
-              );
-          if (joinData) {
+            displayName != null
+              ? [...userJoinInfo]
+                  .reverse()
+                  .find(j => userNameFor(j, displayName) != null)
+              : undefined;
+          const name =
+            joinData && displayName != null
+              ? userNameFor(joinData, displayName)
+              : null;
+          if (joinData?.UserId != null && displayName != null && name) {
             // remove that player from our buffer
             userJoinInfo.splice(userJoinInfo.indexOf(joinData), 1);
 
             // found joined player, now we need to find the BRPlayerState
-            joiningPlayers.push({
-              displayName: joinData.DisplayName,
-              name: joinData.UserName,
-              id: joinData.UserId,
-            });
+            joiningPlayers.push({ displayName, name, id: joinData.UserId });
 
             // get the state of all players so we can determine which is this player
             // TODO: maybe also use the ReplicatedJoinTime, which matches the time for these logs

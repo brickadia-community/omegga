@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import Logger from '@/logger';
 import {
   EA2_VERSION,
+  EA4_VERSION,
   migrateConsoleCommand,
   PREFAB_VERSION,
   resolveConsoleCommands,
@@ -76,5 +77,16 @@ describe('migrateConsoleCommand', () => {
     expect(warn).not.toHaveBeenCalled();
     migrateConsoleCommand('Bricks.LoadTemplate "a" 0 0 0', PREFAB_VERSION);
     expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('warns once when an EA4 command is invoked on an older server', () => {
+    const warn = vi.spyOn(Logger, 'warnp').mockImplementation(() => undefined);
+    migrateConsoleCommand('br.Destruction.Sound.CrackGain 1', EA4_VERSION);
+    migrateConsoleCommand('br.Destruction.Sound.CrackGain 1', 0);
+    expect(warn).not.toHaveBeenCalled();
+    migrateConsoleCommand('br.Destruction.Sound.CrackGain 1', EA4_VERSION - 1);
+    migrateConsoleCommand('br.Destruction.Sound.CrackGain 2', EA4_VERSION - 1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toMatch(/added in Brickadia CL18263/);
   });
 });

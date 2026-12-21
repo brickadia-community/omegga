@@ -5,7 +5,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import BrickadiaServer, { windowsCommandLine } from './server';
+import BrickadiaServer, {
+  hideLaunchSecrets,
+  linuxCommandLine,
+  windowsCommandLine,
+} from './server';
 
 describe('windowsCommandLine', () => {
   it('keeps each plugin arg one argument', () => {
@@ -32,6 +36,55 @@ describe('windowsCommandLine', () => {
       '-plain',
       '-Quoted="a b"',
     ]);
+  });
+});
+
+describe('linuxCommandLine', () => {
+  it('leaves the quoting of values with spaces to the game', () => {
+    expect(
+      linuxCommandLine(
+        ['/steam/BrickadiaServer'],
+        [
+          '-World="Main world"',
+          '-UserDir="/srv/my server/data"',
+          '-port="7777"',
+          '-NotInstalled',
+          '-RemoteConsolePort=0',
+        ],
+        ['-a -b="c d"'],
+        ['-Quoted="a b"', '-Mods=/my plugins/mods'],
+      ),
+    ).toEqual([
+      '--output=L',
+      '--',
+      '/steam/BrickadiaServer',
+      '-World=Main world',
+      '-UserDir=/srv/my server/data',
+      '-port=7777',
+      '-NotInstalled',
+      '-RemoteConsolePort=0',
+      // server.launchArgs and plugin args go on as written
+      '-a -b="c d"',
+      '-Quoted="a b"',
+      '-Mods=/my plugins/mods',
+    ]);
+  });
+});
+
+describe('hideLaunchSecrets', () => {
+  it('hides account values, quoted or not', () => {
+    expect(
+      hideLaunchSecrets([
+        '-Token=abc123',
+        '-User="player@example.com"',
+        '-Password=two words',
+        '-port=7777',
+        '-x -Cookie=k=v -token="q r" -y',
+      ]),
+    ).toBe(
+      '-Token=<hidden> -User=<hidden> -Password=<hidden> -port=7777 ' +
+        '-x -Cookie=<hidden> -token=<hidden> -y',
+    );
   });
 });
 

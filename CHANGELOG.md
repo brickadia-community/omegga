@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.24.3 - 2026-12-20
+
+### Fixes
+
+- Add EA4 console commands to command list
+- `server.publiclyListed: false` now updates server config every launch
+- Fix worlds with spaces in their names loading to Plate
+- Fix players with spaces or parentheses in their user names not being seen joining
+
 ## 1.24.2 - 2026-12-19
 
 ### Fixes

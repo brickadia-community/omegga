@@ -25,6 +25,7 @@ import {
 import RemoteTransport, {
   type CapturedOutput,
 } from '@brickadia/remoteTransport';
+import { writeListing } from '@brickadia/config';
 import { getGlobalToken } from '@cli/auth';
 import { type IConfig } from '@config/types';
 import { type LaunchOptions } from '@omegga/launch';
@@ -156,6 +157,56 @@ export function windowsCommandLine(
     ...gameParams,
     ...pluginArgs.map(quoteGameArg),
   ];
+}
+
+/**
+ * One of omegga's game arguments as an argv word on Linux. The game joins
+ * its argv into a command line and quotes a word with spaces itself, so the
+ * quotes omegga writes for Windows come off: `-World="My World"` left as it
+ * is reaches the game as `-World=""My World""`, an empty world name.
+ */
+function unquoteGameArg(arg: string) {
+  const quoted = /^(-[^\s="]+=)"([^"]*)"$/.exec(arg);
+  return quoted ? quoted[1] + quoted[2] : arg;
+}
+
+/**
+ * The argv for `stdbuf` on Linux, which execs the program and wrappers in
+ * `command`. omegga's game arguments lose their quotes (`unquoteGameArg`),
+ * `server.launchArgs` and plugin launch args go on as written.
+ */
+export function linuxCommandLine(
+  command: string[],
+  gameParams: string[],
+  configArgs: string[],
+  pluginArgs: string[],
+): string[] {
+  return [
+    '--output=L',
+    '--',
+    ...command,
+    ...gameParams.map(unquoteGameArg),
+    ...configArgs,
+    ...pluginArgs,
+  ];
+}
+
+const SECRET_ARG = /^(-(?:User|Password|Token|Cookie)=).*$/is;
+const SECRET_IN_ARGS = /(-(?:User|Password|Token|Cookie)=)(?:"[^"]*"|\S+)/gi;
+
+/**
+ * The launch command line for the log, with account and auth values hidden,
+ * quoted or not: a whole word that is one of them, and any inside a word
+ * that holds several arguments, as `server.launchArgs` can.
+ */
+export function hideLaunchSecrets(params: string[]): string {
+  return params
+    .map(arg =>
+      SECRET_ARG.test(arg)
+        ? arg.replace(SECRET_ARG, '$1<hidden>')
+        : arg.replace(SECRET_IN_ARGS, '$1<hidden>'),
+    )
+    .join(' ');
 }
 
 /** Start a brickadia server */
@@ -526,28 +577,30 @@ export default class BrickadiaServer extends EventEmitter {
             `-RemoteConsoleName="${path.basename(path.dirname(this.path)).replace(/"/g, '')}"`,
           ]
         : []),
-      this.config.server.launchArgs,
     ];
     // remove unused/empty arguments
     const notEmpty = (arg: unknown): arg is string =>
       typeof arg === 'string' && arg.length > 0;
     const command = launchArgs.filter(notEmpty);
+    const ownArgs = gameParams.filter(notEmpty);
+    const configArgs = [this.config.server.launchArgs].filter(notEmpty);
     const pluginArgs = (launch?.args ?? []).filter(notEmpty);
     const params = IS_WINDOWS
-      ? windowsCommandLine(command, gameParams.filter(notEmpty), pluginArgs)
-      : ['--output=L', '--', ...command, ...gameParams, ...pluginArgs].filter(
-          notEmpty,
+      ? windowsCommandLine(command, [...ownArgs, ...configArgs], pluginArgs)
+      : linuxCommandLine(command, ownArgs, configArgs, pluginArgs);
+    Logger.verbose('Params for spawn', hideLaunchSecrets(params));
+
+    // the game only reads its listing setting from its settings file
+    if (this.path) {
+      try {
+        writeListing(this.path, this.config);
+      } catch (err) {
+        Logger.warnp(
+          'Could not set the server listing in the game settings:',
+          (err as Error)?.message ?? err,
         );
-    Logger.verbose(
-      'Params for spawn',
-      params
-        .join(' ')
-        .replace(/-User=".*?"/, '-User="<hidden>"')
-        .replace(/-Password=".*?"/, '-Password="<hidden>"')
-        .replace(/-Token=".*?"/, '-Token="<hidden>"')
-        .replace(/-Cookie=".*?"/, '-Cookie="<hidden>"')
-        .replace(/-Cookie=\S+/, '-Cookie=<hidden>'),
-    );
+      }
+    }
 
     // the remote console ignores instance records that started before this
     const spawned = Math.floor(Date.now() / 1000);

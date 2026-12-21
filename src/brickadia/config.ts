@@ -68,6 +68,51 @@ bIncludeScreenshot=False
   */
 }
 
+const GENERAL_SECTION =
+  '[Server__BP_ServerSettings_General_C BP_ServerSettings_General_C]';
+
+/**
+ * Set the game's "Publicly Listed" server setting from `server.publiclyListed`,
+ * keeping everything else in the game's settings file. Without the setting the
+ * game lists the server, so an unset config value leaves the file alone. Call
+ * it while the game is stopped: the game rewrites the file when it exits.
+ */
+export function writeListing(serverPath: string, config: IConfig) {
+  const listed = config.server.publiclyListed;
+  if (typeof listed !== 'boolean') return;
+
+  const configPath = path.join(
+    serverPath,
+    config.server.savedDir ?? CONFIG_SAVED_DIR,
+    CONFIG_PATH,
+  );
+  const settingsPath = path.join(configPath, SERVER_SETTINGS);
+  const text = fs.existsSync(settingsPath)
+    ? fs.readFileSync(settingsPath, 'utf8')
+    : '';
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const lines = text === '' ? [] : text.split(/\r?\n/);
+  const value = `bPubliclyListed=${listed ? 'True' : 'False'}`;
+
+  const start = lines.indexOf(GENERAL_SECTION);
+  if (start === -1) {
+    while (lines.length && lines[lines.length - 1] === '') lines.pop();
+    if (lines.length) lines.push('');
+    lines.push(GENERAL_SECTION, value, '');
+  } else {
+    let end = start + 1;
+    while (end < lines.length && !lines[end].startsWith('[')) end++;
+    const body = lines
+      .slice(start + 1, end)
+      .filter(line => !/^bPubliclyListed=/i.test(line));
+    while (body.length && body[body.length - 1] === '') body.pop();
+    lines.splice(start + 1, end - start - 1, ...body, value, '');
+  }
+
+  file.mkdir(configPath);
+  fs.writeFileSync(settingsPath, lines.join(eol).replace(/(\r?\n)*$/, eol));
+}
+
 export function read() {
   // TODO: Implement server config reading
 }
