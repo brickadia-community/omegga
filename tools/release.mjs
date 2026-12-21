@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Finishes a release after `just tag`: waits for the Release workflow, approves
-// the staged npm package, waits for npm to serve it, then runs the Announce
-// workflow, which publishes the GitHub release and posts to Discord. Nothing
-// is announced before the package can be installed.
+// the staged npm package once npm has reviewed it, waits for npm to serve it,
+// then runs the Announce workflow, which publishes the GitHub release and
+// posts to Discord. Nothing is announced before the package can be installed.
 //
 //   tools/release.mjs                    release package.json's version
 //   tools/release.mjs v1.24.2            release a specific version
@@ -11,7 +11,7 @@
 // Needs `gh` logged in to GitHub and `npm` (it runs `npm login` when the login
 // has expired). Safe to stop and run again: finished steps are skipped.
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
@@ -61,6 +61,35 @@ function run(cmd, cmdArgs, { inherit = false } = {}) {
   };
 }
 
+/**
+ * Run a command on this terminal, keeping a copy of its error output so the
+ * caller can read why it failed. npm asks for 2FA only when stdin and stdout
+ * are terminals, so only stderr goes through a pipe, shown as it comes.
+ */
+function runShown(cmd, cmdArgs) {
+  const shell = process.platform === 'win32' && cmd === 'npm';
+  return new Promise(resolve => {
+    const child = spawn(cmd, cmdArgs, {
+      cwd: root,
+      shell,
+      stdio: ['inherit', 'inherit', 'pipe'],
+    });
+    let text = '';
+    child.stderr.on('data', d => {
+      process.stderr.write(d);
+      text += d;
+    });
+    child.on('error', e => fail(`could not run ${cmd}: ${e.message}`));
+    child.on('close', code => resolve({ ok: code === 0, text }));
+  });
+}
+
+// npm refuses to approve a staged version until its automated review is done
+const REVIEW_PENDING =
+  /automated review hasn't finished|can't be approved yet/i;
+const REVIEW_RETRY_MS = 30_000;
+const REVIEW_MAX_TRIES = 40;
+
 const gh = (ghArgs, opts) => run('gh', [...ghArgs, '--repo', repo], opts);
 
 const isLive = () =>
@@ -103,6 +132,16 @@ function stageId(list) {
     const id = o.id ?? o.stageId ?? o.stage_id ?? o.uuid;
     if (named && id != null && /^[\w-]+$/.test(String(id))) return String(id);
   }
+  return null;
+}
+
+/** The status of stage `id` (`validating` while npm reviews it), or null. */
+function stageStatus(id) {
+  const res = run('npm', ['stage', 'list', pkg.name, '--json']);
+  if (!res.ok) return null;
+  for (const o of objects(JSON.parse(res.out || 'null')))
+    if (String(o.id ?? o.stageId ?? o.stage_id ?? o.uuid) === id)
+      return typeof o.status === 'string' ? o.status : null;
   return null;
 }
 
@@ -174,14 +213,33 @@ if (isLive()) {
     if (!/^[\w-]+$/.test(id)) fail('no stage id given');
   }
 
-  // 3. approving publishes it; npm prints its login and 2FA link here
-  if (id && !isLive()) {
-    console.log(`>> approving stage ${id} (${spec})`);
-    if (!run('npm', ['stage', 'approve', id], { inherit: true }).ok)
-      fail('npm stage approve failed; run `just release` again to retry');
+  // 3. npm reviews a staged package before it can be approved. Approving
+  // asks for 2FA before it checks the review, so wait here rather than
+  // asking for 2FA on every try
+  for (let i = 0; id && stageStatus(id) === 'validating'; i++) {
+    if (i === 0)
+      console.log(`>> waiting for npm's automated review of ${spec}`);
+    if (i >= 120) fail(`npm is still reviewing ${spec} after 30 minutes`);
+    await sleep(15_000);
   }
 
-  // 4. the registry can take a little while to serve a new version
+  // 4. approving publishes it; npm prints its login and 2FA link here
+  if (id && !isLive()) {
+    for (let i = 1; ; i++) {
+      console.log(`>> approving stage ${id} (${spec})`);
+      const res = await runShown('npm', ['stage', 'approve', id]);
+      if (res.ok || isLive()) break;
+      if (!REVIEW_PENDING.test(res.text) || i >= REVIEW_MAX_TRIES)
+        fail('npm stage approve failed; run `just release` again to retry');
+      console.log(
+        `>> npm's automated review of ${spec} is still running, ` +
+          `trying again in ${REVIEW_RETRY_MS / 1000} s`,
+      );
+      await sleep(REVIEW_RETRY_MS);
+    }
+  }
+
+  // 5. the registry can take a little while to serve a new version
   for (let i = 0; !isLive(); i++) {
     if (i === 0) console.log(`>> waiting for npm to serve ${spec}`);
     if (i >= 120) fail(`${spec} is still not on npm after 10 minutes`);
@@ -190,7 +248,7 @@ if (isLive()) {
   console.log(`>> ${spec} is on npm`);
 }
 
-// 5. the Announce workflow holds the Discord webhook secret
+// 6. the Announce workflow holds the Discord webhook secret
 const release = gh(['release', 'view', tag, '--json', 'isDraft']);
 if (!release.ok) fail(`there is no GitHub release for ${tag}: ${release.err}`);
 if (!JSON.parse(release.out).isDraft && !forceAnnounce) {
