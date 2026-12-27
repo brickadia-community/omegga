@@ -6,7 +6,14 @@ import _ from 'lodash';
 import { z } from 'zod/v4';
 import { ScopeName } from '../scopes';
 import { getContextDeps, protectedProcedure, router } from '../trpc';
-import { waitForEvent } from '../util';
+import { nameSearch, waitForEvent } from '../util';
+
+/**
+ * A ban or kick reason that fits in one quoted console argument: a quote would
+ * end it early, and any kind of line break would end the command.
+ */
+const quotableReason = (reason: string) =>
+  reason.replace(/[\p{Cc}\u2028\u2029]+/gu, ' ').replace(/"/g, "'");
 
 export const playerRouter = router({
   player: router({
@@ -14,7 +21,7 @@ export const playerRouter = router({
       .input(
         z.object({
           page: z.number().optional().default(0),
-          search: z.string().optional().default(''),
+          search: nameSearch,
           sort: z.string().optional().default('name'),
           direction: z.number().optional().default(1),
           filter: z.string().optional().default(''),
@@ -177,10 +184,10 @@ export const playerRouter = router({
         let { reason } = input;
         if (typeof duration !== 'number') return false;
         if (!uuid.match(id)) return false;
-        reason = reason.replace(/\n/g, ' ').replace(/"/g, "'");
+        reason = quotableReason(reason);
         ctx.log(
           'Banning player',
-          omegga.getNameCache()?.savedPlayerNames?.[id].yellow ??
+          omegga.getNameCache()?.savedPlayerNames?.[id]?.yellow ??
             'with id ' + id.yellow,
         );
         omegga.writeln(
@@ -215,7 +222,7 @@ export const playerRouter = router({
         const { id } = input;
         let { reason } = input;
         if (!uuid.match(id)) return false;
-        reason = reason.replace(/\n/g, ' ').replace(/"/g, "'");
+        reason = quotableReason(reason);
         const player = omegga.players.find(p => p.id === id);
         if (!player) return false;
         ctx.log('Kicking player', player.name.yellow);
@@ -248,7 +255,7 @@ export const playerRouter = router({
         if (!banList[id]) return false;
         ctx.log(
           'Unbanning player',
-          omegga.getNameCache()?.savedPlayerNames?.[id].yellow ??
+          omegga.getNameCache()?.savedPlayerNames?.[id]?.yellow ??
             'with id ' + id.yellow,
         );
         omegga.writeln(`${omegga.Console.Chat.Command} /Unban "${id}"`);

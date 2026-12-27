@@ -10,6 +10,7 @@ import {
   drizzle,
   type BetterSQLite3Database,
 } from 'drizzle-orm/better-sqlite3';
+import { isPlainObject, minBy } from 'lodash';
 import fs from 'node:fs';
 import path from 'node:path';
 import { collectLaunchOptions, type LaunchOptions } from './launch';
@@ -187,6 +188,42 @@ export class PluginStorage {
   }
 }
 
+/**
+ * The names of plugins that each wait for another of them to load, or null
+ * when no plugin without a place in the load order waits like that.
+ */
+function findCycle(
+  graph: ReadonlyMap<string, { behind: string[]; placed: boolean }>,
+): string[] | null {
+  const waiting = [...graph].filter(([, node]) => !node.placed);
+  if (!waiting.length) return null;
+
+  // the plugins that load after each one
+  const after = new Map(waiting.map(([name]) => [name, new Set<string>()]));
+  for (const [name, node] of waiting)
+    for (const before of node.behind) after.get(before)?.add(name);
+  const allAfter = (name: string) => {
+    const found = new Set([name]);
+    for (const next of found)
+      for (const other of after.get(next) ?? []) found.add(other);
+    return found.size;
+  };
+
+  // while nothing can be placed, every plugin left has to load before another
+  // one that is left, so following those comes back around. From the plugin
+  // with the fewest after it, that is a circle nothing else has to follow
+  const chain: string[] = [];
+  let name = minBy(
+    waiting.map(([name]) => name),
+    allAfter,
+  );
+  while (name !== undefined && !chain.includes(name)) {
+    chain.push(name);
+    [name] = after.get(name) ?? [];
+  }
+  return name === undefined ? null : chain.slice(chain.indexOf(name));
+}
+
 /*
   Plugin Loader and Scanner
     Allows omegga to scan in plugins and load them
@@ -251,7 +288,7 @@ export class PluginLoader {
               p.getFormat(),
               p.getName().underline,
             );
-            ok = (await p.load()) || ok;
+            if (!(await p.load())) ok = false;
           }
         } else {
           Logger.errorp(
@@ -273,6 +310,14 @@ export class PluginLoader {
     return ok;
   }
 
+  /** Load the enabled plugins that aren't loaded; false when one fails. */
+  async loadEnabled(): Promise<boolean> {
+    let ok = true;
+    for (const p of this.plugins)
+      if (p.isEnabled() && !p.isLoaded() && !(await p.load())) ok = false;
+    return ok;
+  }
+
   // stop all plugins from running
   async unload() {
     Logger.verbose('Unloading plugins');
@@ -284,7 +329,7 @@ export class PluginLoader {
         if (p.isLoaded()) {
           if (!(await p.unload())) {
             Logger.errorp(
-              'Could not unloading plugin',
+              'Could not unload plugin',
               p.getName().brightRed.underline,
             );
             ok = false;
@@ -379,95 +424,107 @@ export class PluginLoader {
       return [];
     }
 
-    // create a DAG of plugins based on dependencies, loadBefore, and loadAfter
+    // create a graph of plugins based on dependencies, loadBefore, and loadAfter
     type DependencyGraphNode = {
       plugin: Plugin;
-      inDegree: number;
+      /** the plugins that load before this one */
       behind: string[];
+      /** how many of the plugins that load after this one have no place yet */
+      inDegree: number;
+      placed: boolean;
     };
-    type DependencyGraph = Record<string, DependencyGraphNode>;
+    const depGraph = new Map<string, DependencyGraphNode>();
+    for (const plugin of unsortedPlugins) {
+      const other = depGraph.get(plugin.getName());
+      if (other) {
+        Logger.warnp(
+          'Skipping plugin',
+          path.basename(plugin.path).yellow.underline + ', which has the name',
+          `"${plugin.getName()}" of`,
+          path.basename(other.plugin.path).yellow.underline,
+        );
+        continue;
+      }
+      depGraph.set(plugin.getName(), {
+        plugin,
+        behind: [],
+        inDegree: 0,
+        placed: false,
+      });
+    }
 
-    const depGraph = unsortedPlugins.reduce((graph, plugin) => {
+    // an order that names a plugin that isn't installed changes nothing
+    const addEdge = (first: string, second: string) => {
+      const [before, after] = [depGraph.get(first), depGraph.get(second)];
+      if (!before || !after) return;
+      after.behind.push(first);
+      before.inDegree++;
+    };
+
+    for (const plugin of unsortedPlugins) {
       const name = plugin.getName();
-      const {
-        dependencies = {},
-        loadAfter = [],
-        loadBefore = [],
-      } = plugin.pluginConfig ?? {};
+      // a skipped plugin orders nothing
+      if (depGraph.get(name)?.plugin !== plugin) continue;
+      // plugin.json is written by hand, so a field can be anything
+      const { dependencies, loadAfter, loadBefore } = plugin.pluginConfig ?? {};
 
-      //create a node in case it doesn't exist
-      graph[name] ??= {} as DependencyGraphNode;
-      graph[name].plugin ??= plugin;
-      graph[name].behind ??= [];
-      graph[name].inDegree ??= 0;
-
-      // add edges for everything ahead of name
-      for (const depName of [...loadAfter, ...Object.keys(dependencies)]) {
-        graph[name].behind.push(depName);
-
-        //create a node and set an inDegree in case it doesn't exist
-        graph[depName] ??= {} as DependencyGraphNode;
-        graph[depName].inDegree ??= 0;
-
-        graph[depName].inDegree++;
+      for (const [depName, dep] of Object.entries(
+        isPlainObject(dependencies) ? dependencies! : {},
+      )) {
+        addEdge(depName, name);
+        const { optional = false, repo = '' } =
+          typeof dep === 'string' ? { repo: dep } : (dep ?? {});
+        if (!optional && !depGraph.has(depName))
+          Logger.warnp(
+            'Plugin',
+            name.yellow.underline,
+            'needs',
+            depName.yellow.underline + ', which is not installed',
+            ...(repo ? [`(${repo})`] : []),
+          );
       }
-
-      // add edges for everything behind name
-      for (const depName of [...loadBefore]) {
-        //create a node and a behind array in case it doesn't exist
-        graph[depName] ??= {} as DependencyGraphNode;
-        graph[depName].behind ??= [];
-
-        graph[depName].behind.push(name);
-
-        graph[name].inDegree++;
-      }
-
-      return graph;
-    }, {} as DependencyGraph);
+      if (Array.isArray(loadAfter))
+        for (const other of loadAfter) addEdge(other, name);
+      if (Array.isArray(loadBefore))
+        for (const other of loadBefore) addEdge(name, other);
+    }
 
     // find all nodes with no incoming edges to start processing
-    let zeros: string[] = Object.entries(depGraph).reduce<string[]>(
-      (arr, [name, { inDegree }]) => {
-        if (inDegree === 0) {
-          arr.push(name);
-        }
-        return arr;
-      },
-      [],
+    let zeros = [...depGraph.keys()].filter(
+      name => depGraph.get(name)?.inDegree === 0,
     );
 
     // execute a topological sort, grouping nodes where the order doesn't matter, in the order that *does* matter
-    const result: string[][] = [];
-    while (zeros.length) {
-      // these nodes can be in any order
-      result.unshift([...zeros]);
-
-      const nextZero = [];
-
-      for (const node of zeros) {
-        for (const neighbor of depGraph[node].behind) {
-          depGraph[neighbor].inDegree--;
-          if (depGraph[neighbor].inDegree === 0) {
-            nextZero.push(neighbor);
-          }
-        }
+    const result: Plugin[][] = [];
+    for (;;) {
+      if (!zeros.length) {
+        // the plugins left are in a cycle, or load before one that is
+        const cycle = findCycle(depGraph);
+        if (!cycle) break;
+        cycle.sort((a, b) => a.localeCompare(b));
+        Logger.warnp(
+          'The load order of these plugins goes in a circle, so part of it is ignored:',
+          cycle.join(', ').yellow,
+        );
+        // placing one of them breaks the cycle
+        zeros = cycle.slice(-1);
       }
 
-      zeros = nextZero;
-    }
+      // these nodes can be in any order
+      const group = zeros.flatMap(name => depGraph.get(name) ?? []);
+      result.unshift(group.map(node => node.plugin));
+      for (const node of group) node.placed = true;
 
-    if (Object.values(depGraph).some(({ inDegree }) => inDegree > 0)) {
-      Logger.verbose(
-        'Cyclic or missing dependencies detected in plugins. Could not resolve load order.',
-      );
-      return [];
+      zeros = [];
+      for (const neighbor of group.flatMap(node => node.behind)) {
+        const node = depGraph.get(neighbor);
+        if (node && --node.inDegree === 0 && !node.placed) zeros.push(neighbor);
+      }
     }
 
     return result
       .map(interchangeablePlugins =>
         interchangeablePlugins
-          .map(name => depGraph[name].plugin)
           // alphabetical order for the sub groups where order doesn't matter so its deterministic
           .sort((a, b) => a.getName().localeCompare(b.getName())),
       )
@@ -657,7 +714,7 @@ export class PluginLoader {
     for (const plugin of this.plugins) {
       // make sure this plugin has docs
       const doc = JSON.parse(JSON.stringify(plugin.getDocumentation()));
-      if (!doc) continue;
+      if (!isPlainObject(doc)) continue;
       const name = plugin.getName();
       if (!name) continue;
 
@@ -666,8 +723,9 @@ export class PluginLoader {
       doc._plugin = plugin;
 
       // add all the commands into a dictionary
-      if (doc.commands) {
+      if (Array.isArray(doc.commands)) {
         for (const cmd of doc.commands) {
+          if (typeof cmd?.name !== 'string') continue;
           this.commands[cmd.name.toLowerCase()] = cmd;
           cmd._plugin = plugin;
         }

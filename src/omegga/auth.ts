@@ -96,6 +96,7 @@ export async function genAuthFiles(
       __LOCAL: fs.existsSync(soft.LOCAL_LAUNCHER),
       branch,
       authDir,
+      savedDir,
       launchArgs,
     },
     credentials: { email, password },

@@ -31,8 +31,11 @@ const PLUGIN_FILE = 'plugin.json';
 export default class NodeVmPlugin extends Plugin {
   // undefined until load() creates the worker and after the worker exits
   #worker: Worker | undefined;
+  #loading = false;
   #outInterface: readline.Interface | undefined;
   #errInterface: readline.Interface | undefined;
+  /** the requests the worker has not answered, each with its reject */
+  #pending = new Map<string, (err: Error) => void>();
 
   // every node vm plugin requires a main file, a doc file, and an access file
   // may evolve this so it checks the contents of the doc file later
@@ -86,20 +89,25 @@ export default class NodeVmPlugin extends Plugin {
     const name = this.getName();
 
     // when the worker emits an error or a log, pass it up to omegga
-    this.plugin.on('error', (resp, ...args) => {
+    this.#handle('error', (resp, ...args) => {
       recordPluginError(name);
       Logger.error(name.brightRed.underline, '!>'.red, ...args);
       this.notify(resp);
     });
-    this.plugin.on('log', (resp, ...args) => {
+    this.#handle('log', (resp, ...args) => {
       Logger.log(name.underline, '>>'.green, ...args);
       this.notify(resp);
     });
 
     // let the worker write commands to brickadia
-    this.plugin.on('exec', (_, cmd) => omegga.writeln(cmd));
+    this.#handle('exec', (resp, cmd) => {
+      if (typeof cmd !== 'string')
+        throw new TypeError(`writeln needs a string, not ${typeof cmd}`);
+      omegga.writeln(cmd);
+      this.notify(resp);
+    });
     // watchLogChunk in the worker, with the remote console
-    this.plugin.on('execCapture', async (resp, cmd) => {
+    this.#handle('execCapture', async (resp, cmd) => {
       try {
         this.notify(
           resp,
@@ -115,7 +123,7 @@ export default class NodeVmPlugin extends Plugin {
 
     // the worker's execCommand, evalLuau, getInstanceInfo and
     // getConsoleCompletions; an error goes back as its message
-    this.plugin.on(
+    this.#handle(
       'remoteConsole',
       async (resp, method: RemoteConsoleMethod, ...args: unknown[]) => {
         if (!REMOTE_CONSOLE_METHODS.includes(method)) {
@@ -133,8 +141,9 @@ export default class NodeVmPlugin extends Plugin {
       },
     );
 
-    // storage interface
-    this.plugin.on('store.get', async (resp, key) => {
+    // storage interface. A failed read rejects in the plugin, which would
+    // otherwise take it for an empty store
+    this.#handle('store.get', async (resp, key) => {
       try {
         this.notify(resp, await this.storage.get(key));
       } catch (e) {
@@ -145,9 +154,10 @@ export default class NodeVmPlugin extends Plugin {
           key,
           e,
         );
+        this.notify(resp, undefined, `store.get failed: ${e}`);
       }
     });
-    this.plugin.on('store.set', async (resp, key, value) => {
+    this.#handle('store.set', async (resp, key, value) => {
       try {
         await this.storage.set(key, JSON.parse(value));
       } catch (e) {
@@ -162,7 +172,7 @@ export default class NodeVmPlugin extends Plugin {
       }
       this.notify(resp);
     });
-    this.plugin.on('store.delete', async (resp, key) => {
+    this.#handle('store.delete', async (resp, key) => {
       try {
         await this.storage.delete(key);
       } catch (e) {
@@ -176,7 +186,7 @@ export default class NodeVmPlugin extends Plugin {
       }
       this.notify(resp);
     });
-    this.plugin.on('store.wipe', async resp => {
+    this.#handle('store.wipe', async resp => {
       try {
         await this.storage.wipe();
       } catch (e) {
@@ -189,7 +199,7 @@ export default class NodeVmPlugin extends Plugin {
       }
       this.notify(resp);
     });
-    this.plugin.on('store.count', async resp => {
+    this.#handle('store.count', async resp => {
       try {
         this.notify(resp, await this.storage.count());
       } catch (e) {
@@ -199,9 +209,10 @@ export default class NodeVmPlugin extends Plugin {
           'error in store.count',
           e,
         );
+        this.notify(resp, undefined, `store.count failed: ${e}`);
       }
     });
-    this.plugin.on('store.keys', async resp => {
+    this.#handle('store.keys', async resp => {
       try {
         this.notify(resp, await this.storage.keys());
       } catch (e) {
@@ -211,11 +222,12 @@ export default class NodeVmPlugin extends Plugin {
           'error in store.keys',
           e,
         );
+        this.notify(resp, undefined, `store.keys failed: ${e}`);
       }
     });
 
     // plugin fetching
-    this.plugin.on('getPlugin', async (resp, name) => {
+    this.#handle('getPlugin', async (resp, name) => {
       const plugin = this.omegga?.pluginLoader?.plugins.find(
         p => p.getName() === name,
       );
@@ -231,29 +243,51 @@ export default class NodeVmPlugin extends Plugin {
       }
     });
 
-    this.plugin.on('emitPlugin', async (resp, target, ev, args) => {
+    this.#handle('emitPlugin', async (resp, target, ev, args) => {
       const plugin = this.omegga?.pluginLoader?.plugins.find(
         p => p.getName() === target,
       );
 
+      // the worker waits for an answer, so a failure is one too
+      let answer: unknown = null;
       if (plugin) {
-        const r = await plugin.emitPlugin(ev, name, args);
-        this.notify(resp, r);
+        try {
+          answer = await plugin.emitPlugin(ev, name, args);
+        } catch (e) {
+          Logger.error(
+            name.brightRed.underline,
+            '!>'.red,
+            `error in emitPlugin of ${ev} to ${target}`,
+            e,
+          );
+        }
       } else {
-        Logger.error(name.brightRed.underline, '!>'.red, 'error in emitPlugin');
+        Logger.error(
+          name.brightRed.underline,
+          '!>'.red,
+          `emitPlugin of ${ev} to ${target}, which is not installed`,
+        );
+      }
+      if (!this.notify(resp, answer) && this.isLoaded()) {
+        Logger.error(
+          name.brightRed.underline,
+          '!>'.red,
+          `the answer of ${target} to ${ev} could not be sent`,
+        );
+        this.notify(resp, null);
       }
     });
 
     // periodic metric snapshots from the worker. the payload crosses a process
     // boundary from plugin-controlled code, so the host re-validates and
     // re-caps it rather than trusting the worker to have done so
-    this.plugin.on('metrics.snapshot', (resp, families) => {
+    this.#handle('metrics.snapshot', (resp, families) => {
       this.omegga?.metrics?.plugins.setSnapshot(this.getName(), families);
       this.notify(resp);
     });
 
     // command registration
-    this.plugin.on('command.registers', async (_, blob) => {
+    this.#handle('command.registers', async (_, blob) => {
       if (typeof blob !== 'string') return;
       const registers = JSON.parse(blob);
       // ensure registers is an array of strings
@@ -270,6 +304,25 @@ export default class NodeVmPlugin extends Plugin {
     this.eventPassthrough = this.eventPassthrough.bind(this);
   }
 
+  // listen for messages of one kind from the worker. They hold whatever plugin
+  // code sent, so a handler that fails is logged rather than ending omegga
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- each handler names its own arguments, as with EventEmitter
+  #handle(action: string, handler: (...args: any[]) => unknown) {
+    this.plugin.on(action, async (...args) => {
+      try {
+        await handler(...args);
+      } catch (e) {
+        Logger.error(
+          this.getName().brightRed.underline,
+          '!>'.red,
+          `error in ${action}`,
+          e,
+        );
+        this.notify(args[0]);
+      }
+    });
+  }
+
   // the worker answers with whatever the plugin returned; it crossed a process
   // boundary from plugin code, so it is checked before the web server uses it
   async http(request: PluginHttpRequest) {
@@ -284,8 +337,15 @@ export default class NodeVmPlugin extends Plugin {
 
   // emit a custom plugin event
   async emitPlugin(ev: string, from: string, args: unknown[]) {
-    const [r]: unknown[] = await this.emit('emitPlugin', ev, from, args);
-    return r;
+    try {
+      const [r]: unknown[] = await this.emit('emitPlugin', ev, from, args);
+      return r;
+    } catch (e) {
+      // a plugin that ended before it answered has no answer; the sender is
+      // not at fault, and may not expect an error
+      if (!this.isLoaded()) return undefined;
+      throw e;
+    }
   }
 
   // documentation is based on doc.json file
@@ -305,8 +365,8 @@ export default class NodeVmPlugin extends Plugin {
 
   // require the plugin into the system, run the init func
   async load() {
-    // can't load the plugin if it's already loaded
-    if (typeof this.#worker !== 'undefined') return false;
+    // can't load the plugin if it's already loaded, or about to be
+    if (this.#loading || typeof this.#worker !== 'undefined') return false;
     // plugins constructed without a server (CLI) cannot be loaded
     if (!this.omegga) return false;
     const omegga = this.omegga;
@@ -319,6 +379,8 @@ export default class NodeVmPlugin extends Plugin {
     };
     this.commands = [];
 
+    let worker: Worker | undefined;
+    this.#loading = true;
     try {
       const config = await this.storage.getConfig();
       if (this.pluginConfig?.emitConfig) {
@@ -327,7 +389,10 @@ export default class NodeVmPlugin extends Plugin {
           JSON.stringify(config),
         );
       }
-      const worker = this.createWorker();
+      worker = this.createWorker();
+      // the worker counts from here on. A plugin that never finishes starting
+      // is terminated, and can be loaded again before this gets to know
+      this.#loading = false;
 
       // tell the worker its name :)
       await this.emit('name', this.getName());
@@ -367,8 +432,8 @@ export default class NodeVmPlugin extends Plugin {
       this.emitStatus();
       return true;
     } catch (e) {
-      // kill the worker
-      await this.emit('kill');
+      if (!worker) this.#loading = false;
+      else if (this.#worker === worker) await this.#killWorker();
 
       recordPluginError(this.getName());
       Logger.error(
@@ -391,25 +456,32 @@ export default class NodeVmPlugin extends Plugin {
       (async () => {
         // can't unload the plugin if it hasn't been loaded
         const worker = this.#worker;
-        if (typeof worker === 'undefined') return false;
+        if (typeof worker === 'undefined') {
+          frozen = false;
+          return false;
+        }
 
         try {
+          // let the unload function wait for the worker to properly cleanup
+          const exited = new Promise(res => {
+            worker.once('exit', res);
+          });
+
           // stop the plugin (cleanly)
-          await this.emit('stop');
+          try {
+            await this.emit('stop');
+          } catch (e) {
+            // a worker that exited while stopping is as stopped as can be
+            if (this.#worker) throw e;
+          }
 
           // remove listeners
           this.omegga?.off('*', this.eventPassthrough);
 
-          // let the unload function wait for the worker to properly cleanup
-          const promise = new Promise(res => {
-            worker.once('exit', res);
-          });
-
-          // kill the worker
-          await this.emit('kill');
+          await this.#killWorker();
 
           // wait for the worker to exit
-          await promise;
+          await exited;
 
           frozen = false;
           if (timed) return false;
@@ -462,35 +534,49 @@ export default class NodeVmPlugin extends Plugin {
     ]);
   }
 
-  // emit an action to the worker and return a promise with its response
+  // ask the worker to exit; one that already has needs nothing more
+  async #killWorker() {
+    try {
+      await this.emit('kill');
+    } catch (e) {
+      Logger.verbose(this.getName(), 'worker ended before it was told to', e);
+    }
+  }
+
+  // emit an action to the worker and return a promise with its response, which
+  // rejects when the worker exits without one
   emit(action: string, ...args: unknown[]): Promise<unknown[]> {
     // no worker means no response; callers treat empty results as failure
-    if (!this.#worker) return Promise.resolve([]);
+    const worker = this.#worker;
+    if (!worker) return Promise.resolve([]);
 
     const messageId = 'message:' + this.messageCounter++;
 
-    // promise waits for the message to resolve
-    const promise = new Promise<unknown[]>(resolve =>
-      this.plugin.once(messageId, (_, ...x) => resolve(x)),
-    );
+    return new Promise<unknown[]>((resolve, reject) => {
+      const onAnswer = (_: unknown, ...x: unknown[]) => {
+        this.#pending.delete(messageId);
+        resolve(x);
+      };
+      const fail = (err: unknown) => {
+        this.#pending.delete(messageId);
+        this.plugin.off(messageId, onAnswer);
+        reject(err);
+      };
+      this.plugin.once(messageId, onAnswer);
+      this.#pending.set(messageId, fail);
 
-    // post the message
-    try {
-      this.#worker.postMessage({
-        action,
-        args: [messageId, ...args],
-      });
-    } catch (e) {
-      return Promise.reject(e);
-    }
-
-    // return the promise
-    return promise;
+      // post the message
+      try {
+        worker.postMessage({ action, args: [messageId, ...args] });
+      } catch (e) {
+        fail(e);
+      }
+    });
   }
 
-  // notify a response to the worker
-  notify(action: string, ...args: unknown[]) {
-    if (!this.#worker) return;
+  // notify a response to the worker; false when it could not be sent
+  notify(action: string, ...args: unknown[]): boolean {
+    if (!this.#worker) return false;
 
     // post the message
     try {
@@ -498,8 +584,9 @@ export default class NodeVmPlugin extends Plugin {
         action,
         args: [...args],
       });
+      return true;
     } catch {
-      // do nothing here
+      return false;
     }
   }
 
@@ -533,9 +620,15 @@ export default class NodeVmPlugin extends Plugin {
     this.#errInterface.on('line', Logger.error);
 
     // attach message emitter
-    worker.on('message', ({ action, args }) =>
-      this.plugin.emit(action, ...args),
-    );
+    worker.on('message', message => {
+      // a terminated worker can still have messages on the way when the plugin
+      // is loaded again
+      if (this.#worker !== worker) return;
+      // a plugin with access to worker_threads can post anything
+      if (typeof message?.action !== 'string' || !Array.isArray(message.args))
+        return;
+      this.plugin.emit(message.action, ...message.args);
+    });
 
     // broadcast an error if there is one
     worker.on('error', err => {
@@ -549,11 +642,14 @@ export default class NodeVmPlugin extends Plugin {
 
     // when the worker exits - set its variable to undefined this knows it's stopped
     worker.on('exit', () => {
+      // a frozen worker was already dealt with when it was terminated, and by
+      // now the plugin can have a new one
+      if (this.#worker !== worker) return;
       this.omegga?.off('*', this.eventPassthrough);
       this.#outInterface?.removeAllListeners('line');
       this.#errInterface?.removeAllListeners('line');
       try {
-        if (this.#worker) this.#worker.terminate();
+        worker.terminate();
       } catch (err) {
         Logger.error(
           '!>'.red,
@@ -563,6 +659,9 @@ export default class NodeVmPlugin extends Plugin {
         );
       }
       this.#worker = undefined;
+      // whoever still waits for an answer would wait forever
+      for (const reject of [...this.#pending.values()])
+        reject(new Error('the plugin exited before it answered'));
       // this fires on a crash as well as a clean unload. without it a crashed
       // plugin's last metric snapshot would keep being scraped as if live
       this.dropMetrics();

@@ -141,6 +141,42 @@ describe('plugin http routes', () => {
     expect(p.seen).toHaveLength(0);
   });
 
+  it('gives a public plugin no user for a cross-origin POST', async () => {
+    const p = plugin(async r => ({ body: { user: r.user } }), true);
+    for (const [origin, user] of [
+      ['https://elsewhere.example', null],
+      [undefined, { id: '1' }],
+    ] as const) {
+      const res = await request(app(p), '/api/v1/plugin/maps/save', {
+        method: 'POST',
+        headers: { 'x-test-user': '1', ...(origin && { origin }) },
+      });
+      expect(res.status).toBe(200);
+      const got = JSON.parse(res.body);
+      if (user) expect(got.user).toMatchObject(user);
+      else expect(got.user).toBeNull();
+    }
+  });
+
+  it('takes a POST from its own page behind a proxy that replaces Host', async () => {
+    const p = plugin(async () => ({ body: 'done' }));
+    const ways: Record<string, string>[] = [
+      { 'x-forwarded-host': 'omegga.example.com' },
+      { 'sec-fetch-site': 'same-origin' },
+    ];
+    for (const headers of ways) {
+      const res = await request(app(p), '/api/v1/plugin/maps/save', {
+        method: 'POST',
+        headers: {
+          'x-test-user': '1',
+          origin: 'https://omegga.example.com',
+          ...headers,
+        },
+      });
+      expect(res.status).toBe(200);
+    }
+  });
+
   it('answers 404 for no answer or no such plugin, 500 for a throw, 504 for a hang', async () => {
     const auth = { headers: { 'x-test-user': '1' } };
     expect(

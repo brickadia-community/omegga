@@ -1,7 +1,8 @@
 export { AnimatedDropdown } from './animated-dropdown';
 export { Background } from './background';
 export { Button } from './button';
-export { Calendar, MONTHS, monthShape } from './calendar';
+export { Calendar, MONTHS, daysOf, monthShape } from './calendar';
+export type { CalendarDays } from './calendar';
 export { ChatEntry, UserName } from './chat-entry';
 export { ChatTime } from './chat-time';
 export { Dimmer } from './dimmer';

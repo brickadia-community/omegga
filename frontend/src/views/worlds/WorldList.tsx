@@ -1,3 +1,4 @@
+import { worldNameError } from '@backend/worldName';
 import {
   AnimatedDropdown,
   Button,
@@ -118,6 +119,7 @@ export const WorldList = () => {
 
   const matches = (w: string) => w.toLowerCase().includes(search.toLowerCase());
   const [worldName, setWorldName] = useState<string | null>(null);
+  const nameError = worldNameError(worldName ?? '');
   const saveAsConfirm = useConfirm<string | null>({
     title: 'Save World As',
     content: (
@@ -131,6 +133,7 @@ export const WorldList = () => {
             onChange={s => setWorldName(s)}
           />
         </p>
+        {nameError && <p style={{ color: 'red' }}>{nameError}</p>}
       </>
     ),
     leftButton: done => (
@@ -140,7 +143,11 @@ export const WorldList = () => {
       </Button>
     ),
     rightButton: done => (
-      <Button disabled={!worldName} main onClick={() => done(worldName)}>
+      <Button
+        disabled={!worldName || !!nameError}
+        main
+        onClick={() => done(worldName)}
+      >
         <IconPlus />
         Save As
       </Button>
@@ -160,6 +167,7 @@ export const WorldList = () => {
             onChange={s => setWorldName(s)}
           />
         </p>
+        {nameError && <p style={{ color: 'red' }}>{nameError}</p>}
         <p>
           <Dropdown
             value={newMap}
@@ -177,7 +185,7 @@ export const WorldList = () => {
     ),
     rightButton: done => (
       <Button
-        disabled={!worldName}
+        disabled={!worldName || !!nameError}
         main
         onClick={() => done({ name: worldName!, map: newMap })}
       >

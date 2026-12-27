@@ -8,6 +8,8 @@ Register custom `/commands` by returning `{registeredCommands: ['foo', 'bar']}` 
 
 By defining an `async pluginEvent(event, from, ...args)` method in your plugin class, you can respond to events from other plugins, where `from` is the name of the other plugin, `event` is the name of the custom event, and `args` is an array of any passed arguments.
 
+To send one, get the other plugin with `await Omegga.getPlugin(name)` and call its `emitPlugin(event, ...args)`. It resolves to what that plugin's `pluginEvent` returned, or to nothing (`null` or `undefined`) when the plugin has stopped, has no `pluginEvent`, or fails to answer. Failures are logged.
+
 ## Globals
 
 - `OMEGGA_UTIL` - access to the `src/util/index.js` module

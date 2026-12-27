@@ -5,6 +5,7 @@ import type {
   PluginHttpResponse,
 } from '@/plugin';
 import express from 'express';
+import { isCrossOriginWrite } from './crossOrigin';
 import { asyncRoute, HttpError } from './middleware';
 
 /** what the routes need from a plugin */
@@ -24,10 +25,6 @@ export interface PluginHttpDeps {
   /** how long a plugin has to answer; defaults to 10 seconds */
   timeoutMs?: number;
 }
-
-// methods a browser sends cross-site without asking first; a logged-in user's
-// cookie rides along on them, so they are refused from another origin
-const UNSAFE = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 function headersOf(req: express.Request): Record<string, string> {
   const out: Record<string, string> = {};
@@ -55,17 +52,6 @@ function queryOf(req: express.Request): Record<string, string | string[]> {
 const hasBody = (req: express.Request) =>
   req.headers['content-length'] !== undefined ||
   req.headers['transfer-encoding'] !== undefined;
-
-/** whether a browser sent this from a page on another site */
-function crossOrigin(req: express.Request) {
-  const origin = req.headers.origin;
-  if (!origin) return false;
-  try {
-    return new URL(origin).host !== req.headers.host;
-  } catch {
-    return true;
-  }
-}
 
 function send(res: express.Response, out: PluginHttpResponse) {
   res.status(out.status ?? 200);
@@ -108,17 +94,20 @@ export function pluginHttpRouter(deps: PluginHttpDeps): express.Router {
       const plugin = deps.findPlugin(req.params.plugin);
       if (!plugin?.isLoaded()) throw new HttpError(404, 'no such plugin');
 
-      const found = req.session?.mfaPending
-        ? null
-        : await deps.findUser(req.session?.userId);
+      // another site's page can't act with the login of whoever opens it
+      const foreign = isCrossOriginWrite(req);
+      const found =
+        foreign || req.session?.mfaPending
+          ? null
+          : await deps.findUser(req.session?.userId);
       const user =
         found && !found.isBanned
           ? { id: found.id, username: found.username }
           : null;
       const isPublic = plugin.getDocumentation()?.http?.public === true;
-      if (!isPublic && !user) throw new HttpError(401, 'unauthorized');
-      if (!isPublic && UNSAFE.has(req.method) && crossOrigin(req))
+      if (!isPublic && foreign)
         throw new HttpError(403, 'cross-origin request');
+      if (!isPublic && !user) throw new HttpError(401, 'unauthorized');
 
       const request: PluginHttpRequest = {
         method: req.method,

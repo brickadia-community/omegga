@@ -2,6 +2,7 @@ import type { OmeggaLike, OmeggaPlayer, WeaponClass } from '@/plugin';
 import { type IBrickBounds } from '@util/brick';
 import { type WriteSaveObject } from 'brs-js';
 import { brick as brickUtils, color } from '../util/';
+import { canQuote, quoteArg, sendCommand, singleCommand } from './consoleArgs';
 import { uncategorizedText } from './logLine';
 import { watchCommand } from './logWrangler';
 
@@ -152,7 +153,10 @@ class Player implements OmeggaPlayer {
   static kill(omegga: OmeggaLike, target: string | OmeggaPlayer) {
     const player = resolveTarget(omegga, target);
     if (player?.name)
-      omegga.writeln(`${omegga.Console.Server.Players.Kill} "${player.name}"`);
+      sendCommand(
+        omegga,
+        `${omegga.Console.Server.Players.Kill} "${player.name}"`,
+      );
   }
 
   static damage(
@@ -163,7 +167,8 @@ class Player implements OmeggaPlayer {
     const player = resolveTarget(omegga, target);
     if (amount === 0) return;
     if (player?.name)
-      omegga.writeln(
+      sendCommand(
+        omegga,
         `${omegga.Console.Server.Players.Damage} "${player.name}" ${amount}`,
       );
   }
@@ -185,7 +190,8 @@ class Player implements OmeggaPlayer {
     const player = resolveTarget(omegga, target);
     if (!item) return;
     if (player?.name)
-      omegga.writeln(
+      sendCommand(
+        omegga,
         `${omegga.Console.Server.Players.GiveItem} "${player.name}" ${item}`,
       );
   }
@@ -198,7 +204,8 @@ class Player implements OmeggaPlayer {
     const player = resolveTarget(omegga, target);
     if (!item) return;
     if (player?.name)
-      omegga.writeln(
+      sendCommand(
+        omegga,
         `${omegga.Console.Server.Players.RemoveItem} "${player.name}" ${item}`,
       );
   }
@@ -210,7 +217,8 @@ class Player implements OmeggaPlayer {
   ) {
     const player = resolveTarget(omegga, target);
     if (player?.name)
-      omegga.writeln(
+      sendCommand(
+        omegga,
         `${omegga.Console.Server.Players.SetTeam} "${player.name}" ${teamIndex}`,
       );
   }
@@ -222,7 +230,8 @@ class Player implements OmeggaPlayer {
   ) {
     const player = resolveTarget(omegga, target);
     if (player?.name)
-      omegga.writeln(
+      sendCommand(
+        omegga,
         `${omegga.Console.Server.Players.SetMinigame} "${player.name}" ${index}`,
       );
   }
@@ -235,7 +244,8 @@ class Player implements OmeggaPlayer {
   ) {
     const player = resolveTarget(omegga, target);
     if (player?.name)
-      omegga.writeln(
+      sendCommand(
+        omegga,
         `${omegga.Console.Server.Players.SetLeaderboardValue} "${player.name}" ${minigameIndex} ${score}`,
       );
   }
@@ -252,7 +262,9 @@ class Player implements OmeggaPlayer {
 
     const match = await watchCommand(
       omegga,
-      `${omegga.Console.Server.Players.PrintLeaderboardValue} "${name}" ${minigameIndex}`,
+      singleCommand(
+        `${omegga.Console.Server.Players.PrintLeaderboardValue} "${name}" ${minigameIndex}`,
+      ),
       (_line, match) => {
         if (match?.groups?.generator !== 'LogConsoleCommands') return;
 
@@ -279,8 +291,9 @@ class Player implements OmeggaPlayer {
     const player = resolveTarget(omegga, target);
     if (!player?.name) return;
 
-    omegga.writeln(
-      `${omegga.Console.Server.Players.SetLeaderboardValue} "${player.name}" "${key}" "${value}"`,
+    sendCommand(
+      omegga,
+      `${omegga.Console.Server.Players.SetLeaderboardValue} "${player.name}" ${quoteArg(key)} ${quoteArg(String(value))}`,
     );
   }
 
@@ -290,14 +303,14 @@ class Player implements OmeggaPlayer {
     key: string,
   ): Promise<number | null> {
     const player = resolveTarget(omegga, target);
-    if (!player?.name) return null;
+    if (!player?.name || !canQuote(key)) return null;
 
     const { name, id } = player;
 
     // LogConsoleCommands: <uuid> leaderboard value Key = 0
     const match = await watchCommand<RegExpMatchArray>(
       omegga,
-      `${omegga.Console.Server.Players.PrintLeaderboardValue} "${name}" "${key}"`,
+      `${omegga.Console.Server.Players.PrintLeaderboardValue} "${name}" ${quoteArg(key)}`,
       (_line, match) => {
         if (match?.groups?.generator !== 'LogConsoleCommands') return;
 

@@ -98,7 +98,9 @@ export const serverRouter = router({
       _statusFetch ??= omegga
         .getServerStatus()
         .then(status => {
-          if (status && _server) _server.lastReportedStatus = status;
+          // it may have stopped since
+          if (status && _server && omegga.started)
+            _server.lastReportedStatus = status;
           return status ?? null;
         })
         .catch(err => {

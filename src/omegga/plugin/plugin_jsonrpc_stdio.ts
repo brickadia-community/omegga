@@ -9,6 +9,8 @@ import {
 } from '@/plugin';
 import { type WriteSaveObject } from 'brs-js';
 import {
+  isJSONRPCRequest,
+  isJSONRPCResponse,
   JSONRPCClient,
   JSONRPCServer,
   JSONRPCServerAndClient,
@@ -63,6 +65,21 @@ function spawnMainFile(file: string) {
     process.env.ComSpec ?? 'cmd.exe',
     ['/d', '/s', '/c', `""${file}""`],
     { windowsVerbatimArguments: true },
+  );
+}
+
+/**
+ * Whether a parsed line of a plugin's output is a JSON-RPC message or a batch
+ * of them, rather than a log line that happens to be JSON.
+ */
+function isRpcMessage(value: unknown): boolean {
+  const list: unknown[] = Array.isArray(value) ? value : [value];
+  // the library's own checks read fields off anything, null included
+  const objects = list.filter(m => typeof m === 'object' && m !== null);
+  return (
+    list.length > 0 &&
+    objects.length === list.length &&
+    (objects.every(isJSONRPCRequest) || objects.every(isJSONRPCResponse))
   );
 }
 
@@ -350,28 +367,37 @@ export default class RpcPlugin extends Plugin {
     const name = this.getName();
 
     this.#outInterface?.on('line', line => {
+      let message: unknown;
       try {
-        const rpcData = JSON.parse(line);
-        try {
-          this.#rpc.receiveAndSend(rpcData);
-        } catch (e) {
-          Logger.error(
-            this.getName().brightRed.underline,
-            '!>'.red,
-            'error parsing rpc data',
-            e,
-            line,
-          );
-        }
+        message = JSON.parse(line);
       } catch {
-        // fallback to logging
-        Logger.log(name.underline, '>>'.green, line);
+        // not JSON, so it is logged below
       }
+      if (!isRpcMessage(message)) {
+        Logger.log(name.underline, '>>'.green, line);
+        return;
+      }
+      this.#rpc.receiveAndSend(message).catch(e => {
+        Logger.error(
+          name.brightRed.underline,
+          '!>'.red,
+          'error parsing rpc data',
+          e,
+          line,
+        );
+      });
     });
 
     // stderr - print out the errors
     this.#errInterface?.on('line', err => {
       Logger.error(name.brightRed.underline, '!>'.red, err);
+    });
+
+    // a write to a process that just died fails here, before node sees the
+    // exit; without a listener the error would end omegga. detachListeners
+    // leaves it on, as writes can still be on their way
+    this.#child?.stdin.on('error', err => {
+      Logger.verbose(name, 'could not be written to:', err.message);
     });
 
     this.#child?.on('error', () => this.kill());
@@ -452,6 +478,8 @@ export default class RpcPlugin extends Plugin {
     // wait for the process to exit
     await promise;
     this.#child = undefined;
+    // events sent while it was ending have no answer either
+    this.#rpc.rejectAllPendingRequests('Plugin Terminated');
     this.emitStatus();
   }
 
@@ -475,6 +503,24 @@ export default class RpcPlugin extends Plugin {
         this.writeln(JSON.stringify(req));
         return Promise.resolve();
       } catch (error) {
+        // an answer JSON can't hold: the plugin still waits for one, or for
+        // all those of its batch
+        const answers = [req]
+          .flat()
+          .filter(({ id, method }) => id !== undefined && !method)
+          .map(answer => {
+            try {
+              JSON.stringify(answer);
+              return answer;
+            } catch (e) {
+              const error = { code: -32603, message: String(e) };
+              return { jsonrpc: '2.0', id: answer.id, error };
+            }
+          });
+        if (answers.length > 0)
+          this.writeln(
+            JSON.stringify(Array.isArray(req) ? answers : answers[0]),
+          );
         return Promise.reject(error);
       }
     });
@@ -969,6 +1015,8 @@ export default class RpcPlugin extends Plugin {
 
   // emit a custom plugin event
   async emitPlugin(event: string, from: string, args: unknown[]) {
+    // nobody would answer
+    if (!this.isLoaded()) return null;
     return await this.emit('plugin:emit', [event, from, ...args]);
   }
 

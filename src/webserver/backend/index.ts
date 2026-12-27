@@ -22,6 +22,7 @@ import expressSession from 'express-session';
 import http from 'http';
 import https from 'https';
 import path from 'path';
+import { refuseCrossOrigin } from './crossOrigin';
 import Database from './database';
 import setupMetrics from './metrics';
 import {
@@ -146,6 +147,8 @@ export default class Webserver {
       cookie: {
         path: '/',
         secure: this.https,
+        // links to the UI keep working; other sites' requests go without it
+        sameSite: 'lax',
         maxAge: 365 * 24 * 60 * 60 * 1000, // 1 year
       },
       store: new SqliteStore({
@@ -222,6 +225,8 @@ export default class Webserver {
             req.session.save();
             res.status(200).json({ mfaRequired: true });
           } else {
+            // left over from a sign-in that stopped at the code
+            delete req.session.mfaPending;
             req.session.save();
             res.status(200).json({});
           }
@@ -399,12 +404,14 @@ export default class Webserver {
         findUser: id => this.database.findUserById(id),
       }),
     );
+    this.app.use('/api/v1', refuseCrossOrigin);
     this.app.use('/api/v1', openApi);
     this.app.use('/api/v1', api);
 
     // --- tRPC ---
     this.app.use(
       '/trpc',
+      refuseCrossOrigin,
       createExpressMiddleware({
         router: appRouter,
         createContext,

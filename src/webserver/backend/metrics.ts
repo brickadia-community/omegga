@@ -99,10 +99,6 @@ export default function (server: Webserver) {
       'Failed to log restart',
       database.addChatLog('server', {}, action + ' server...'),
     );
-    omegga.once('mapchange', () => {
-      omegga.restoreServer();
-    });
-
     if (update && omegga.config.__STEAM) {
       Logger.logp('Stopping server for auto-update...');
       await omegga.stop();
@@ -187,12 +183,20 @@ export default function (server: Webserver) {
   }
 
   server.lastReportedStatus = null;
+  omegga.on('server:stopped', () => {
+    server.lastReportedStatus = null;
+  });
   server.serverStatusInterval = setInterval(async () => {
     if (!omegga.started) return;
     try {
       // get the server status
       const status = await omegga.getServerStatus();
       if (!status) return;
+
+      // send the unaltered status to the frontend via serverEvents. The check
+      // below can wait through a whole restart, which this is too old for
+      server.lastReportedStatus = status;
+      serverEvents.emit('heartbeat', status);
 
       try {
         await checkAutoRestart(status);
@@ -202,10 +206,6 @@ export default function (server: Webserver) {
 
       // get players by id
       const players = status.players.map(p => p.id);
-
-      // send the unaltered status to the frontend via serverEvents
-      server.lastReportedStatus = status;
-      serverEvents.emit('heartbeat', status);
 
       // collect and emit system utilization metrics
       serverEvents.emit('utilization', collectUtilization(omegga.path));

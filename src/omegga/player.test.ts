@@ -121,3 +121,27 @@ describe('Player getters with the stdio console', () => {
     ]);
   });
 });
+
+describe('Player console arguments', () => {
+  it.each(['a"b', 'Kills\nExampleCommand', 'a\rb'])(
+    'refuses the leaderboard key %j',
+    async key => {
+      for (const mode of ['remote', 'stdio'] as const) {
+        const { player, sent } = fakeOmegga(mode);
+        expect(() => player.setLeaderboard(key, 1)).toThrow(/line break/);
+        expect(await player.getLeaderboard(key)).toBeNull();
+        expect(sent).toEqual([]);
+      }
+    },
+  );
+
+  it('refuses a value that holds a line break', () => {
+    const { player, sent } = fakeOmegga('stdio');
+    const value = '1\nExampleCommand';
+    expect(() => player.giveItem(value as 'Weapon_Bow')).toThrow(/line break/);
+    expect(() => player.setTeam(value as unknown as number)).toThrow(
+      /line break/,
+    );
+    expect(sent).toEqual([]);
+  });
+});

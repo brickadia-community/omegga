@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
-import type { PrometheusSeries } from '../prometheus';
+import type Omegga from '@omegga/server';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { appRouter } from '.';
+import type Database from '../database';
+import { PrometheusClient, type PrometheusSeries } from '../prometheus';
+import { setContextDeps, type Context } from '../trpc';
 import { nameSeries } from './metrics';
 
 const series = (labels: Record<string, string>): PrometheusSeries => ({
@@ -64,5 +68,53 @@ describe('nameSeries', () => {
 
   it('returns nothing for a query that matched nothing', () => {
     expect(nameSeries([], 'up')).toEqual([]);
+  });
+});
+
+describe('the dashboard cache', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('shares one set of queries, and keeps only so many answers', async () => {
+    setContextDeps({
+      omegga: {
+        config: {
+          metrics: { prometheus: { enabled: true, cacheSeconds: 60 } },
+        },
+      } as unknown as Omegga,
+      database: {} as Database,
+    });
+    const caller = appRouter.createCaller({
+      user: { username: 'boss', isOwner: true },
+      log: () => {},
+      error: () => {},
+    } as unknown as Context);
+    let queries = 0;
+    const answer = async () => {
+      queries++;
+      return [];
+    };
+    vi.spyOn(PrometheusClient.prototype, 'query').mockImplementation(answer);
+    vi.spyOn(PrometheusClient.prototype, 'queryRange').mockImplementation(
+      answer,
+    );
+    const { dashboards } = await caller.metrics.info();
+    const ask = (range: number) =>
+      caller.metrics.dashboard({ id: dashboards[0].id, range });
+
+    await ask(3600);
+    const once = queries;
+    expect(once).toBeGreaterThan(0);
+    await Promise.all([ask(7200), ask(7200), ask(7200)]);
+    expect(queries).toBe(2 * once);
+    await ask(3600);
+    expect(queries).toBe(2 * once);
+
+    // enough other ranges push the first one out
+    for (let i = 1; i <= 50; i++) await ask(7200 + i);
+    queries = 0;
+    await ask(3600);
+    expect(queries).toBe(once);
   });
 });

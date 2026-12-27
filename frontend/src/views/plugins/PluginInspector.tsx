@@ -21,11 +21,12 @@ import {
   IconPlus,
   IconRefresh,
 } from '@tabler/icons-react';
-import { debounce } from '@utils';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useRoute } from 'wouter';
 import { Permissions } from '../../permissions';
 import { handleGlobalError, trpc } from '../../trpc';
+import { createConfigSaver, type ConfigEdit } from './configSaver';
+
 const jsonEq = (a: any, b: any) => {
   try {
     return JSON.stringify(a) === JSON.stringify(b);
@@ -41,6 +42,8 @@ export const PluginInspector = () => {
   const [loading, setLoading] = useState(Boolean(plugin?.path));
   const [waiting, setWaiting] = useState(false);
   const [showSave, setShowSave] = useState<Record<string, boolean>>({});
+  // the plugins whose settings the server doesn't have
+  const [unsaved, setUnsaved] = useState<string[]>([]);
 
   const canGet = useHasScope(Permissions.PluginGet);
   const canLoad = useHasScope(Permissions.PluginLoad);
@@ -53,10 +56,22 @@ export const PluginInspector = () => {
     { enabled: !!params?.id && canGet },
   );
 
+  const saveConfigRef = useRef<(edit: ConfigEdit) => Promise<boolean>>(
+    async () => false,
+  );
+  const [saver] = useState(() =>
+    createConfigSaver(edit => saveConfigRef.current(edit)),
+  );
+  // an edit still waiting when another plugin is opened is saved right away
+  useEffect(() => () => void saver.flush(), [saver, params?.id]);
+
   useEffect(() => {
     if (getQuery.data) {
       setPlugin(getQuery.data);
-      setConfig(getQuery.data.config ?? {});
+      // a refetch must not undo an edit that isn't saved yet
+      setConfig(
+        saver.pending(getQuery.data.path) ?? getQuery.data.config ?? {},
+      );
       setLoading(false);
     } else if (getQuery.isError) {
       setLoading(false);
@@ -68,86 +83,88 @@ export const PluginInspector = () => {
   const toggleMutation = trpc.plugin.toggle.useMutation();
   const configMutation = trpc.plugin.config.useMutation();
 
-  const loadPlugin = async () => {
+  // the buttons stay off until the plugin on screen has done what one asked
+  const whileWaiting = async (work: (shortPath: string) => Promise<void>) => {
     if (!params?.id) return;
     setWaiting(true);
-    await loadMutation.mutateAsync({ shortPath: params.id });
-    await getQuery.refetch();
-    setWaiting(false);
-  };
-  const unloadPlugin = async () => {
-    if (!params?.id) return;
-    setWaiting(true);
-    await unloadMutation.mutateAsync({ shortPath: params.id });
-    await getQuery.refetch();
-    setWaiting(false);
-  };
-  const reloadPlugin = async () => {
-    if (!params?.id) return;
-    setWaiting(true);
-    const ok = await unloadMutation.mutateAsync({ shortPath: params.id });
-    if (ok) {
-      await loadMutation.mutateAsync({ shortPath: params.id });
+    try {
+      await work(params.id);
+    } catch (err) {
+      console.error('request for plugin', params.id, 'failed', err);
+    } finally {
+      setWaiting(false);
     }
-    await getQuery.refetch();
-    setWaiting(false);
   };
-  const togglePlugin = async (enabled: boolean) => {
-    if (!params?.id) return;
-    setWaiting(true);
-    await toggleMutation.mutateAsync({ shortPath: params.id, enabled });
-    await getQuery.refetch();
-    setWaiting(false);
-  };
+  const loadPlugin = () =>
+    whileWaiting(async shortPath => {
+      // a plugin gets the config that is saved when it loads
+      if (!(await saver.flush(shortPath))) return;
+      await loadMutation.mutateAsync({ shortPath });
+      await getQuery.refetch();
+    });
+  const unloadPlugin = () =>
+    whileWaiting(async shortPath => {
+      await unloadMutation.mutateAsync({ shortPath });
+      await getQuery.refetch();
+    });
+  const reloadPlugin = () =>
+    whileWaiting(async shortPath => {
+      if (!(await saver.flush(shortPath))) return;
+      if (await unloadMutation.mutateAsync({ shortPath }))
+        await loadMutation.mutateAsync({ shortPath });
+      await getQuery.refetch();
+    });
+  const togglePlugin = (enabled: boolean) =>
+    whileWaiting(async shortPath => {
+      await toggleMutation.mutateAsync({ shortPath, enabled });
+      await getQuery.refetch();
+    });
 
-  const configRef = useRef(config);
-  configRef.current = config;
   const pluginRef = useRef(plugin);
   pluginRef.current = plugin;
 
+  const utils = trpc.useUtils();
   trpc.plugin.onStatus.useSubscription(undefined, {
     enabled: canGet,
     onError: handleGlobalError,
     onData(data) {
+      // saving a config shows the cached copy again, so that has to keep up
+      utils.plugin.get.setData(
+        { shortPath: data.shortPath },
+        old => old && { ...old, ...data },
+      );
       if (data.shortPath !== pluginRef.current?.path) return;
       setPlugin((prev: any) => ({ ...prev!, ...data }));
     },
   });
 
-  const saveConfig = useMemo(
-    () =>
-      debounce(async () => {
-        if (!params?.id || !pluginRef.current) return;
+  saveConfigRef.current = async ({ shortPath, config, changed }) => {
+    // the cached copy is what shows when this plugin is opened again, so it
+    // has to have the edit. A refetch that began before the save doesn't
+    await utils.plugin.get.cancel({ shortPath });
+    utils.plugin.get.setData({ shortPath }, old => old && { ...old, config });
 
-        const diff: Record<string, boolean> = {};
-        const config = configRef.current;
-        const pluginPath = pluginRef.current.path;
-        for (const c in pluginRef.current?.config ?? {}) {
-          if (pluginRef.current?.config[c] != config[c]) {
-            diff[c] = true;
-          }
-          const ok = await configMutation.mutateAsync({
-            shortPath: params?.id,
-            config,
-          });
-          if (ok) {
-            setShowSave(diff);
-            setTimeout(() => {
-              setShowSave({});
-              setPlugin((p: any) =>
-                p?.path === pluginPath ? { ...p, config } : p,
-              );
-            });
-          }
-        }
-      }, 500),
-    [params?.id],
-  );
+    const ok = await configMutation
+      .mutateAsync({ shortPath, config })
+      .catch(() => false);
+    if (!ok) {
+      console.error('could not save the config of', shortPath);
+      // keep the edit on screen, but load the plugin again the next time
+      utils.plugin.get.invalidate({ shortPath }, { refetchType: 'none' });
+      setUnsaved(old => [...new Set([...old, shortPath])]);
+      return false;
+    }
+    setUnsaved(old => old.filter(path => path !== shortPath));
+    if (pluginRef.current?.path !== shortPath) return true;
+    setShowSave(changed);
+    setTimeout(() => setShowSave({}));
+    return true;
+  };
 
   const updateConfig = (key: string, value: any) => {
     if (!plugin || !config) return;
-    setConfig(prev => ({ ...prev, [key]: value }));
-    saveConfig();
+    // the plugin on screen, which is not the one in the URL while that loads
+    setConfig(saver.edit(plugin.path, config, key, value));
   };
 
   return (
@@ -200,6 +217,14 @@ export const PluginInspector = () => {
               Configs
             </div>
             <div className="option-list">
+              {unsaved.includes(plugin.path) && (
+                <div className="option-item">
+                  <b className="option-name" role="alert">
+                    These settings could not be saved. Edit one, or press Load
+                    or Reload, to try again.
+                  </b>
+                </div>
+              )}
               {Object.keys(plugin.documentation.config ?? {}).length === 0 && (
                 <div className="option-item">
                   <i className="option-name">None</i>

@@ -7,6 +7,7 @@ import { type Plugin } from '@omegga/plugin/interface';
 import Omegga from '@omegga/server';
 import { type IOmeggaOptions } from '@omegga/types';
 import { sanitize } from '@util/chat';
+import { nameInDir } from '@util/file';
 import { checkWsl } from '@util/wsl';
 import { serverEvents } from '@webserver/backend/events';
 import readline from 'readline';
@@ -583,6 +584,24 @@ Players: ${status.players.length === 0 ? 'none'.grey : ''}
           await plugin.unload();
         }
       } else if (subcommand === 'reload') {
+        const { pluginLoader } = this.omegga;
+        if (args.length === 0) {
+          log('Unloading plugins');
+          await pluginLoader.unload();
+          const stuck = pluginLoader.plugins.filter(p => p.isLoaded());
+          log('Scanning for new plugins');
+          if (stuck.length > 0 || !(await pluginLoader.scan())) {
+            err(
+              ...(stuck.length > 0
+                ? ['Could not unload', stuck.map(p => p.getName()).join(', ')]
+                : ['Could not scan for plugins']),
+              '- loading the other plugins again without a scan',
+            );
+            await pluginLoader.loadEnabled();
+            return;
+          }
+        }
+
         let plugins = (
           args.length === 0
             ? this.omegga.pluginLoader.plugins
@@ -594,16 +613,8 @@ Players: ${status.players.length === 0 ? 'none'.grey : ''}
         ).filter(p => p.isEnabled());
 
         const loaded = plugins.filter(p => p.isLoaded());
-        log('Unloading', loaded.length, 'plugins');
+        if (loaded.length > 0) log('Unloading', loaded.length, 'plugins');
         for (const plugin of loaded) await plugin.unload();
-
-        if (args.length === 0) {
-          log('Scanning for new plugins');
-          if (!(await this.omegga.pluginLoader.scan())) {
-            err('Could not scan for plugins. All plugins are unloaded');
-            return;
-          }
-        }
 
         plugins = (
           args.length === 0
@@ -774,11 +785,10 @@ Players: ${status.players.length === 0 ? 'none'.grey : ''}
             );
           } else {
             log('Available worlds:');
-            const prefix = this.omegga.worldPath + '/';
             for (const world of worlds) {
               this.log(
                 '  ',
-                world.replace(prefix, '').replace(/\.brdb$/, '').yellow,
+                nameInDir(this.omegga.worldPath, world, '.brdb').yellow,
               );
             }
           }

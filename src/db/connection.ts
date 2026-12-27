@@ -11,7 +11,7 @@ export function openDb(filepath: string): BetterSqlite3.Database {
   // sqlite calls this per row; cache the compiled pattern (it is identical
   // across a query) so a table scan doesn't recompile it every row. reuse is
   // safe because the regex has no g/y flag, so test() carries no lastIndex
-  let cache: { pattern: string; regex: RegExp } | null = null;
+  let cache: { pattern: string; regex: RegExp | null } | null = null;
   db.function(
     'regexp',
     { deterministic: true },
@@ -23,9 +23,11 @@ export function openDb(filepath: string): BetterSqlite3.Database {
         if (!cache || cache.pattern !== pattern) {
           cache = { pattern, regex: new RegExp(pattern, 'i') };
         }
-        return cache.regex.test(value) ? 1 : 0;
+        return cache.regex?.test(value) ? 1 : 0;
       } catch {
-        // an invalid pattern must not abort the whole query
+        // an invalid pattern must not abort the whole query. One that is too
+        // long fails on every test, which is slow, so it isn't tried again
+        cache = { pattern, regex: null };
         return 0;
       }
     },

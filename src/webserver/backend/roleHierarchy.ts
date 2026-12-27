@@ -128,6 +128,12 @@ export function validateHierarchy(
   return null;
 }
 
+/**
+ * Whether a user may act on another one's account. The actor needs a higher
+ * role than the target, and every permission the target has: whoever can set a
+ * user's password can sign in as them, and roles don't show what was granted
+ * to a user directly.
+ */
 export async function checkUserHierarchy(
   actor: IStoreUser,
   target: IStoreUser,
@@ -136,12 +142,21 @@ export async function checkUserHierarchy(
   if (target.isOwner) return 'cannot modify the owner';
   const { database } = getContextDeps();
   const targetRoles = await database.getUserAssignedRoles(target);
-  if (targetRoles.length === 0) return null;
-  const targetMaxOrder = Math.max(...targetRoles.map(r => r.order));
-  const actorRoles = await database.getUserAssignedRoles(actor);
-  const actorMaxOrder = Math.max(0, ...actorRoles.map(r => r.order));
-  if (actorMaxOrder <= targetMaxOrder)
-    return 'cannot modify a user with equal or higher role';
+  if (targetRoles.length > 0) {
+    const targetMaxOrder = Math.max(...targetRoles.map(r => r.order));
+    const actorRoles = await database.getUserAssignedRoles(actor);
+    const actorMaxOrder = Math.max(0, ...actorRoles.map(r => r.order));
+    if (actorMaxOrder <= targetMaxOrder)
+      return 'cannot modify a user with equal or higher role';
+  }
+
+  const effective = async (user: IStoreUser) =>
+    getActorEffectivePermissions(
+      user,
+      await database.getUserRolePermissions(user),
+    );
+  if (!actorHasAllPermissions(await effective(actor), await effective(target)))
+    return 'cannot modify a user with permissions you do not have';
   return null;
 }
 

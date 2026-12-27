@@ -120,3 +120,24 @@ describe('OmeggaWrapper log lines', () => {
     ]);
   });
 });
+
+describe('OmeggaWrapper closed event', () => {
+  it('says how the game ended', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'omegga-wrapper-'));
+    const on = vi.spyOn(BrickadiaServer.prototype, 'on');
+    const wrapper = new OmeggaWrapper(dir, {
+      server: { port: 7777, console: 'stdio' },
+    } as IConfig);
+    const closed = on.mock.calls.find(([event]) => event === 'closed')![1];
+    const ended = vi.fn();
+    wrapper.on('closed', ended);
+    closed(3, null);
+    closed(null, 'SIGKILL');
+    expect(ended.mock.calls).toEqual([
+      [3, null],
+      [null, 'SIGKILL'],
+    ]);
+    vi.restoreAllMocks();
+    rmSync(dir, { recursive: true, force: true });
+  });
+});

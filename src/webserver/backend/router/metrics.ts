@@ -67,17 +67,29 @@ function client(conf: PrometheusSettings): PrometheusClient {
 // Dashboard results are cached because the scrape interval is the real
 // resolution limit: asking more often than prometheus is filled returns the
 // same points, and several people with the UI open should not multiply load.
-const cache = new Map<string, { at: number; value: unknown }>();
+const cache = new Map<string, { until: number; value: Promise<unknown> }>();
+// the UI asks for a handful of ranges per dashboard, but the API takes any
+const MAX_CACHED = 50;
 
-async function cached<T>(
+function cached<T>(
   key: string,
   ttlSeconds: number,
   fn: () => Promise<T>,
 ): Promise<T> {
+  const now = Date.now();
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < ttlSeconds * 1000) return hit.value as T;
-  const value = await fn();
-  cache.set(key, { at: Date.now(), value });
+  if (hit && now < hit.until) return hit.value as Promise<T>;
+
+  for (const [old, { until }] of cache) if (now >= until) cache.delete(old);
+  if (cache.size >= MAX_CACHED) cache.delete(cache.keys().next().value!);
+
+  const value = fn();
+  const entry = { until: now + ttlSeconds * 1000, value };
+  cache.set(key, entry);
+  // a failure isn't worth keeping
+  value.catch(() => {
+    if (cache.get(key) === entry) cache.delete(key);
+  });
   return value;
 }
 

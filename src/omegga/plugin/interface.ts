@@ -244,7 +244,9 @@ export class Plugin {
   // get the plugin name, usually based on documentation data
   getName() {
     const doc = this.getDocumentation();
-    return (doc ? doc.name : path.basename(this.path)) || 'unnamed plugin';
+    return String(
+      (doc ? doc.name : path.basename(this.path)) || 'unnamed plugin',
+    );
   }
 
   // get the documentation object for this plugin

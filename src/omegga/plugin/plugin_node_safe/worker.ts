@@ -22,7 +22,7 @@ import Player from '@omegga/player';
 import Omegga from '@omegga/server';
 import OmeggaUtil from '@util';
 import 'colors';
-import { cloneDeep } from 'lodash';
+import { cloneDeepWith, isPlainObject } from 'lodash';
 import EventEmitter from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -61,8 +61,60 @@ if (!parentPort) throw new Error('plugin worker must run in a worker thread');
 const port = parentPort;
 
 // stringify an unknown thrown value for logging
-const errStr = (e: unknown): string =>
-  e instanceof Error ? (e.stack ?? String(e)) : String(e);
+const errStr = (e: unknown): string => {
+  try {
+    return e instanceof Error ? (e.stack ?? String(e)) : String(e);
+  } catch {
+    return 'an error that has no text';
+  }
+};
+
+// the vm hands out proxies, which can't be posted, so a copy goes out. lodash
+// copies a proxy of a Map or a Set as an empty one, so containers are copied
+// here, each one once however often the value holds it
+const copy = <T>(value: T): T => {
+  const seen = new Map<unknown, unknown>();
+  const deep = (v: unknown): unknown => {
+    if (typeof v !== 'object' || v === null) return v;
+    const known = seen.get(v);
+    if (known) return known;
+    // what most data is made of comes first: every look at a proxy is slow
+    if (Array.isArray(v)) {
+      const list: unknown[] = [];
+      seen.set(v, list);
+      for (let i = 0; i < v.length; i++) list.push(deep(v[i]));
+      return list;
+    }
+    if (isPlainObject(v)) {
+      const object: Record<string, unknown> = {};
+      seen.set(v, object);
+      const from = v as Record<string, unknown>;
+      for (const k of Object.keys(from)) object[k] = deep(from[k]);
+      return object;
+    }
+    if (v instanceof Map) {
+      const map = new Map();
+      seen.set(v, map);
+      for (const [k, item] of v) map.set(deep(k), deep(item));
+      return map;
+    }
+    if (v instanceof Set) {
+      const set = new Set();
+      seen.set(v, set);
+      for (const item of v) set.add(deep(item));
+      return set;
+    }
+    // in a list, as lodash turns what it can't copy into {} on its own but
+    // leaves it alone inside something, and posting it then fails
+    const list = [v];
+    const [out] = cloneDeepWith(list, part =>
+      part === list || part === v ? undefined : deep(part),
+    ) as unknown[];
+    seen.set(v, out);
+    return out;
+  };
+  return deep(value) as T;
+};
 
 // handle message passing
 port.on('message', ({ action, args }) => parent.emit(action, ...args));
@@ -71,9 +123,12 @@ port.on('message', ({ action, args }) => parent.emit(action, ...args));
 const emit = (action: string, ...args: unknown[]) => {
   const messageId = 'message:' + messageCounter++;
 
-  // promise waits for the message to resolve
+  // promise waits for the message to resolve; the host sends an error's
+  // message second
   return new Promise((resolve, reject) => {
-    parent.once(messageId, resolve);
+    parent.once(messageId, (value?: unknown, error?: string) =>
+      error === undefined ? resolve(value) : reject(new Error(error)),
+    );
 
     try {
       // post the message
@@ -83,6 +138,15 @@ const emit = (action: string, ...args: unknown[]) => {
     }
   });
 };
+
+// tell the host something that has no answer
+const tell = (action: string, ...args: unknown[]) =>
+  port.postMessage({ action, args: ['', ...args] });
+
+// answer a request from the host with a value from the plugin; throws when the
+// value has something in it (a function, say) that can't be posted
+const answer = (resp: string, value: unknown) =>
+  tell(resp, copy(value) ?? null);
 
 // tell omegga to exec a command
 const exec = (cmd: string) => emit('exec', cmd);
@@ -104,7 +168,7 @@ omegga.getPlugin = async name => {
   };
   if (plugin) {
     plugin.emitPlugin = async (ev: string, ...args: unknown[]) => {
-      return await emit('emitPlugin', name, ev, cloneDeep(args));
+      return await emit('emitPlugin', name, ev, copy(args));
     };
     return plugin;
   } else {
@@ -118,7 +182,7 @@ const remoteConsole = async (
   method: RemoteConsoleMethod,
   ...args: unknown[]
 ) => {
-  const reply = (await emit('remoteConsole', method, ...cloneDeep(args))) as {
+  const reply = (await emit('remoteConsole', method, ...copy(args))) as {
     value?: unknown;
     error?: string;
   } | null;
@@ -292,13 +356,13 @@ async function createVm(
     try {
       pluginCode = fs.readFileSync(file).toString();
     } catch (e) {
-      emit('error', 'failed to read plugin source: ' + errStr(e));
+      tell('error', 'failed to read plugin source: ' + errStr(e));
       throw 'failed to read plugin source: ' + errStr(e);
     }
   }
 
   if (pluginCode === undefined) {
-    emit('error', 'plugin source was not loaded');
+    tell('error', 'plugin source was not loaded');
     throw 'plugin source was not loaded';
   }
 
@@ -308,7 +372,7 @@ async function createVm(
     const pluginOutput = vm.run(pluginCode, file);
     PluginClass = pluginOutput?.default ?? pluginOutput;
   } catch (e) {
-    emit('error', 'plugin failed to init');
+    tell('error', 'plugin failed to init');
     Logger.errorp(pluginName.brightRed, e);
     throw 'plugin failed to init: ' + errStr(e);
   }
@@ -319,26 +383,26 @@ async function createVm(
     typeof PluginClass.prototype !== 'object'
   ) {
     PluginClass = undefined;
-    emit('error', 'plugin does not export a class');
+    tell('error', 'plugin does not export a class');
     throw 'plugin does not export a class';
   }
 
   if (typeof PluginClass.prototype.init !== 'function') {
     PluginClass = undefined;
-    emit('error', 'plugin is missing init() function');
+    tell('error', 'plugin is missing init() function');
     throw 'plugin is missing init() function';
   }
 
   if (typeof PluginClass.prototype.stop !== 'function') {
     PluginClass = undefined;
-    emit('error', 'plugin is missing stop() function');
+    tell('error', 'plugin is missing stop() function');
     throw 'plugin is missing stop() function';
   }
 }
 
 // kill this plugin
 parent.on('kill', resp => {
-  emit(resp);
+  tell(resp);
   process.exit(0);
 });
 
@@ -347,7 +411,7 @@ parent.on('name', (resp, name) => {
   pluginName = name;
   // temp save prefix changes to avoid collision
   omegga._tempSavePrefix = 'omegga_' + name + '_temp';
-  emit(resp);
+  tell(resp);
 });
 
 // enable metrics. The host sends this only when the endpoint is on, so
@@ -360,21 +424,21 @@ parent.on('metrics.enable', (resp, flushInterval: number) => {
   metricsFlush = setInterval(flushMetrics, flushInterval);
   // the worker must never be held open by a metrics timer
   metricsFlush.unref();
-  emit(resp);
+  tell(resp);
 });
 
 // get memory usage for this plugin
-parent.on('mem', resp => emit(resp, 'mem', process.memoryUsage()));
+parent.on('mem', resp => tell(resp, 'mem', process.memoryUsage()));
 
 // create the vm
 parent.on('load', async (resp, pluginPath, options) => {
   try {
     await createVm(pluginPath, options);
 
-    emit(resp, true);
+    tell(resp, true);
   } catch (err) {
     Logger.errorp(pluginName.brightRed, 'error creating vm', errStr(err));
-    emit(resp, false);
+    tell(resp, false);
   }
 });
 
@@ -395,17 +459,17 @@ parent.on('start', async (resp, config) => {
         cmds instanceof Array &&
         cmds.every(i => typeof i === 'string')
       ) {
-        emit('command.registers', JSON.stringify(cmds));
+        tell('command.registers', JSON.stringify(cmds));
       }
     }
-    emit(resp, true);
+    tell(resp, true);
   } catch (err) {
-    emit(
+    tell(
       'error',
       'error starting plugin',
       err instanceof Error ? (err.stack ?? String(err)) : JSON.stringify(err),
     );
-    emit(resp, false);
+    tell(resp, false);
     Logger.errorp(pluginName.brightRed, 'Error starting plugin', err);
   }
 });
@@ -421,29 +485,32 @@ parent.on('stop', async resp => {
     metricsFlush = undefined;
     metricsRegistry.clear();
     lastSnapshot = '';
-    emit(resp, true);
+    tell(resp, true);
   } catch (err) {
-    emit('error', 'error stopping plugin', errStr(err));
-    emit(resp, false);
+    tell('error', 'error stopping plugin', errStr(err));
+    tell(resp, false);
   }
 });
 
 // HTTP requests to the plugin's routes; null tells the host there's no answer
 parent.on('http', async (resp, request) => {
-  if (typeof pluginInstance?.http !== 'function') return emit(resp, null);
+  if (typeof pluginInstance?.http !== 'function') return tell(resp, null);
   try {
-    emit(resp, (await pluginInstance.http(request)) ?? null);
+    answer(resp, await pluginInstance.http(request));
   } catch (err) {
-    emit('error', 'error in http handler', errStr(err));
-    emit(resp, { status: 500, body: 'plugin error' });
+    tell('error', 'error in http handler', errStr(err));
+    tell(resp, { status: 500, body: 'plugin error' });
   }
 });
 
 // handle emitPlugins
 parent.on('emitPlugin', async (resp, ev, from, args) => {
-  if (pluginInstance?.pluginEvent) {
-    emit(resp, await pluginInstance.pluginEvent(ev, from, ...args));
-  } else {
-    emit(resp, null);
+  if (typeof pluginInstance?.pluginEvent !== 'function')
+    return tell(resp, null);
+  try {
+    answer(resp, await pluginInstance.pluginEvent(ev, from, ...args));
+  } catch (err) {
+    tell('error', `error in pluginEvent of ${ev} from ${from}`, errStr(err));
+    tell(resp, null);
   }
 });

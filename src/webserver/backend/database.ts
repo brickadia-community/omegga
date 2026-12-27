@@ -17,6 +17,7 @@ import {
   gt,
   inArray,
   lt,
+  notInArray,
   or,
   sql,
   type SQL,
@@ -124,14 +125,13 @@ export default class Database extends EventEmitter {
       path.join(this.omegga.configPath, 'BanList.json'),
       { persistent: false },
     );
-    watcher
-      .on('add', () => setTimeout(this.syncBanList.bind(this), 500))
-      .on('change', () =>
-        setTimeout(() => {
-          this.syncBanList();
-          this.emit('update.bans');
-        }, 500),
-      );
+    const onBanList = () =>
+      setTimeout(() => {
+        this.syncBanList();
+        this.emit('update.bans');
+      }, 500);
+    // the first ban on a server makes the file
+    watcher.on('add', onBanList).on('change', onBanList);
     setTimeout(this.syncBanList.bind(this), 500);
 
     const handleKick = (
@@ -1292,12 +1292,25 @@ export default class Database extends EventEmitter {
       .from(schema.playerHistory)
       .where(baseWhere)
       .get();
+    // whoever is searched for by their exact name or id comes first, and only
+    // once, whatever page the sort would put them on
+    const isExact =
+      search.length > 0
+        ? or(
+            eq(schema.playerHistory.id, search),
+            eq(schema.playerHistory.name, search),
+            eq(schema.playerHistory.displayName, search),
+          )
+        : undefined;
     // counted per row rather than joined, so the subquery runs for the page
     // being shown unless the sort itself needs every count
     // built rather than written out: the query builder qualifies both tables,
     // which a hand-written subquery has to do itself or its bare "id" resolves
     // to chat_logs.id and matches nobody. json_extract stays raw because
-    // drizzle has no helper for sqlite's json functions
+    // drizzle has no helper for sqlite's json functions.
+    // the + drops the id column's text affinity, which json_extract doesn't
+    // have: with it sqlite can't seek in the sender index, and reads all of it
+    // for every player
     const messageCount = sql<number>`${this.db
       .select({ n: count() })
       .from(schema.chatLogs)
@@ -1305,11 +1318,19 @@ export default class Database extends EventEmitter {
         and(
           eq(
             sql`json_extract(${schema.chatLogs.user}, '$.id')`,
-            schema.playerHistory.id,
+            sql`+${schema.playerHistory.id}`,
           ),
           eq(schema.chatLogs.action, 'msg'),
         ),
       )}`;
+
+    const exactRows = isExact
+      ? this.db
+          .select({ row: schema.playerHistory, messageCount })
+          .from(schema.playerHistory)
+          .where(and(baseWhere, isExact))
+          .all()
+      : [];
 
     const players = this.db
       .select({
@@ -1327,7 +1348,17 @@ export default class Database extends EventEmitter {
         messageCount,
       })
       .from(schema.playerHistory)
-      .where(baseWhere)
+      .where(
+        exactRows.length > 0
+          ? and(
+              baseWhere,
+              notInArray(
+                schema.playerHistory.id,
+                exactRows.map(r => r.row.id),
+              ),
+            )
+          : baseWhere,
+      )
       .orderBy(
         ...(relevance
           ? [relevance, desc(schema.playerHistory.lastSeen)]
@@ -1345,36 +1376,17 @@ export default class Database extends EventEmitter {
       messageCount: p.messageCount,
     }));
 
-    // exact match detection
-    if (search.length > 0 && page === 0) {
-      const exactRows = this.db
-        .select({ row: schema.playerHistory, messageCount })
-        .from(schema.playerHistory)
-        .where(
-          or(
-            eq(schema.playerHistory.id, search),
-            eq(schema.playerHistory.name, search),
-            eq(schema.playerHistory.displayName, search),
-          ),
-        )
-        .all();
-      if (exactRows.length > 0) {
-        for (const res of exactRows) {
-          const idx = result.findIndex(p => p.id === res.row.id);
-          if (idx >= 0) result.splice(idx, 1);
-        }
-        result.splice(
-          0,
-          0,
-          ...exactRows.map(r => ({
-            ...this._toUserHistory(r.row),
-            messageCount: r.messageCount,
-          })),
-        );
-      }
-    }
+    if (page === 0)
+      result.unshift(
+        ...exactRows.map(r => ({
+          ...this._toUserHistory(r.row),
+          messageCount: r.messageCount,
+        })),
+      );
 
-    return { pages: Math.ceil(total / limit), total, players: result };
+    const rest = total - exactRows.length;
+    const pages = Math.max(Math.ceil(rest / limit), Math.min(total, 1));
+    return { pages, total, players: result };
   }
 
   // get paginated users

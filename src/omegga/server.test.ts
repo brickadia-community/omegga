@@ -9,10 +9,12 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mockOmegga } from '@/test/util';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PREFAB_VERSION, resolveConsoleCommands } from './commands';
 import LogWrangler from './logWrangler';
-import Omegga, { quoteArg } from './server';
+import { quoteArg } from './consoleArgs';
+import Omegga from './server';
 
 const PREFIX = '[2026.11.26-21.32.58:497][321]';
 const PRESET_SAVED = 'LogConsoleCommands: Environment preset saved.';
@@ -68,6 +70,40 @@ function fakeOmegga(consoleMode: 'remote' | 'stdio', dir: string, game: Game) {
   Object.assign(omegga, { addWatcher: wrangler.addWatcher });
   return { omegga, sent };
 }
+
+describe('Omegga.restartServer', () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  /** restart, with the map changing some minutes later */
+  async function restart(...minutes: number[]) {
+    const omegga = mockOmegga();
+    omegga.started = true;
+    vi.spyOn(omegga, 'getNextWorld').mockReturnValue(null);
+    vi.spyOn(omegga, 'changeMap').mockResolvedValue(true);
+    const restore = vi.spyOn(omegga, 'restoreServer').mockResolvedValue();
+    for (const wait of minutes) {
+      const done = omegga.restartServer();
+      await vi.advanceTimersByTimeAsync(wait * 60_000);
+      if (wait === minutes.at(-1)) omegga.emit('mapchange', { map: 'Plate' });
+      await vi.advanceTimersByTimeAsync(10_000);
+      await done;
+    }
+    omegga.emit('mapchange', { map: 'Plate' });
+    return restore.mock.calls.length;
+  }
+
+  it('puts players back once, on the map change of the restart', async () => {
+    expect(await restart(0)).toBe(1);
+    // slower than the restart waits for
+    expect(await restart(1)).toBe(1);
+    expect(await restart(0.1, 0.2)).toBe(1);
+  });
+
+  it('does not put players back in a world that is loaded later', async () => {
+    expect(await restart(6)).toBe(0);
+  });
+});
 
 describe('Omegga console methods', () => {
   let dir: string;
@@ -257,6 +293,69 @@ describe('Omegga command arguments', () => {
     expect(sent).toEqual([]);
   });
 
+  // a name that would end its quotes and start a command of its own
+  const BAD_NAMES = ['x" Plate\nExampleCommand\n"', 'a"b', 'a\rb'];
+
+  it.each(BAD_NAMES)('fails a world call with the name %j', async name => {
+    for (const mode of ['remote', 'stdio'] as const) {
+      const { omegga, sent } = fakeOmegga(mode, os.tmpdir(), () => {});
+      // a file system that allows these names in a world's file
+      omegga.getWorldPath = () => undefined;
+      expect(await omegga.saveWorldAs(name)).toBe(false);
+      expect(await omegga.createEmptyWorld(name)).toBe(false);
+      omegga.getWorldPath = () => 'world.brdb';
+      expect(await omegga.loadWorld(name)).toBe(false);
+      expect(await omegga.loadWorldRevision(name, 1)).toBe(false);
+      expect(sent).toEqual([]);
+    }
+  });
+
+  it('fails a call whose map holds a line break', async () => {
+    const { omegga, sent } = fakeOmegga('stdio', os.tmpdir(), () => {});
+    const map = 'Plate\nExampleCommand' as 'Plate';
+    expect(await omegga.createEmptyWorld('test', map)).toBe(false);
+    expect(await omegga.changeMap(map)).toBe(false);
+    expect(sent).toEqual([]);
+  });
+
+  it.each(BAD_NAMES)('does not save under the name %j', async name => {
+    for (const mode of ['remote', 'stdio'] as const) {
+      const { omegga, sent } = fakeOmegga(mode, os.tmpdir(), () => {});
+      await expect(omegga.saveEnvironment(name)).rejects.toThrow(
+        /quote or line break/,
+      );
+      expect(sent).toEqual([]);
+    }
+  });
+
+  it('checks the name of an awaited brick save', async () => {
+    const sent: string[] = [];
+    const omegga = Object.create(Omegga.prototype) as Omegga;
+    Object.defineProperties(omegga, {
+      Console: { value: resolveConsoleCommands(PREFAB_VERSION - 1) },
+      version: { value: PREFAB_VERSION - 1 },
+    });
+    Object.assign(omegga, {
+      watchLogChunk: async (
+        cmd: string,
+        _pattern: RegExp,
+        { first }: { first: (match: string[]) => boolean },
+      ) => {
+        sent.push(cmd);
+        expect(first(['Saving my save.brs...'])).toBe(true);
+      },
+    });
+    for (const name of BAD_NAMES)
+      await expect(omegga.saveBricksAsync(name)).rejects.toThrow(/line break/);
+    expect(sent).toEqual([]);
+    await omegga.saveBricksAsync('my save');
+    await omegga.saveBricksAsync('"my save"');
+    expect(sent).toEqual([
+      `${omegga.Console.Bricks.Save} "my save"`,
+      `${omegga.Console.Bricks.Save} "my save"`,
+    ]);
+  });
+
   it('still sends an ordinary command', () => {
     const sent: string[] = [];
     const omegga = omeggaWith(sent);
@@ -264,5 +363,37 @@ describe('Omegga command arguments', () => {
     expect(sent).toEqual([
       `${omegga.Console.Server.Minigames.SavePreset} 2 "arena"`,
     ]);
+  });
+});
+
+describe('Omegga.findPlayerByName', () => {
+  const find = (search: string, ...players: (string | [string, string])[]) => {
+    const omegga = Object.create(Omegga.prototype) as Omegga;
+    omegga.players = players.map(p => {
+      const [name, displayName] = typeof p === 'string' ? [p, p] : p;
+      return { name, displayName } as OmeggaPlayer;
+    });
+    return omegga.findPlayerByName(search)?.name ?? null;
+  };
+
+  it.each(['Bob', 'bob', 'BOB'])('finds the exact name for %s', search => {
+    expect(find(search, 'BigOldBear', 'Bobby', 'Bob')).toBe('Bob');
+    // a display name counts as much as a user name
+    expect(find(search, 'BigOldBear', 'Bobby', ['ann', 'Bob'])).toBe('ann');
+  });
+
+  it('prefers a name that holds the search over a fuzzy match', () => {
+    expect(find('BOB', 'BigOldBear', 'xXBobXx')).toBe('xXBobXx');
+    expect(find('BOB', 'BigOldBear', ['ann', 'Mr. Bob'])).toBe('ann');
+  });
+
+  it('falls back to a fuzzy match', () => {
+    expect(find('Bob', 'Ann', 'BigOldBear')).toBe('BigOldBear');
+    expect(find('zed', 'Ann', 'BigOldBear')).toBeNull();
+  });
+
+  it('finds nobody for an empty search', () => {
+    expect(find('', 'Ann')).toBeNull();
+    expect(find(' ', 'Ann B')).toBeNull();
   });
 });

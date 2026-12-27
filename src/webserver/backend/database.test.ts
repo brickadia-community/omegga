@@ -34,6 +34,27 @@ function createTestDb() {
   return { sqlite, db };
 }
 
+/** the steps SQLite takes for each statement `run` sends that contains `text` */
+async function queryPlans(
+  sqlite: BetterSqlite3.Database,
+  text: string,
+  run: (database: Database) => Promise<unknown>,
+) {
+  const queries: { query: string; params: unknown[] }[] = [];
+  const db = drizzle(sqlite, {
+    logger: { logQuery: (query, params) => queries.push({ query, params }) },
+  });
+  await run(createDatabase(sqlite, db));
+  return queries
+    .filter(q => q.query.includes(text))
+    .map(({ query, params }) =>
+      sqlite
+        .prepare<unknown[], { detail: string }>(`EXPLAIN QUERY PLAN ${query}`)
+        .all(...params)
+        .map(step => step.detail),
+    );
+}
+
 function createDatabase(
   sqlite: BetterSqlite3.Database,
   db: BetterSQLite3Database,
@@ -626,6 +647,51 @@ describe('Database', () => {
         sort: 'relevance',
       });
       expect(players[0].displayName).toBe('lantern');
+    });
+
+    it('keeps an exact name out of a filter it is not in', async () => {
+      await seedNames(
+        [
+          ['Zed', 'Zed'],
+          ['Zedd', 'Zedd'],
+        ],
+        [100, 200],
+      );
+      const zed = (await database.getPlayers({ search: 'Zed' })).players[0].id;
+      const { players } = await database.getPlayers({ search: 'Zed' });
+      expect(players.map(p => p.name)).toEqual(['Zed', 'Zedd']);
+      const other = players.find(p => p.id !== zed)!.id;
+      const banned = await database.getPlayers({
+        search: 'Zed',
+        limitId: [other],
+      });
+      expect(banned.players.map(p => p.name)).toEqual(['Zedd']);
+      expect(banned.total).toBe(1);
+    });
+
+    it('shows an exact name on the first page only', async () => {
+      const names = ['Brick', 'Brick1', 'Brick2', 'Brick3', 'Brick4'];
+      await seedNames(
+        names.map(n => [n, n]),
+        [500, 400, 300, 200, 100],
+      );
+      const page = (n: number) =>
+        database.getPlayers({
+          search: 'Brick',
+          sort: 'name',
+          direction: -1,
+          count: 2,
+          page: n,
+        });
+      const pages = [await page(0), await page(1)];
+      expect(pages.map(p => p.players.map(q => q.name))).toEqual([
+        ['Brick', 'Brick4', 'Brick3'],
+        ['Brick2', 'Brick1'],
+      ]);
+      expect(pages[0]).toMatchObject({ pages: 2, total: 5 });
+      // the only match is the exact one
+      const alone = await database.getPlayers({ search: 'Brick4' });
+      expect(alone).toMatchObject({ pages: 1, total: 1 });
     });
 
     it('treats wildcards in the search as literal characters', async () => {
@@ -1352,6 +1418,73 @@ describe('Database', () => {
         'Bob',
         'Zebra',
       ]);
+    });
+
+    it('getPlayers search matches names that are not Latin', async () => {
+      await database.addVisit({ id: 'n1', name: 'Жук', displayName: 'Жук' });
+      await database.addVisit({ id: 'n2', name: '太郎', displayName: '太郎' });
+
+      const find = async (search: string) =>
+        (await database.getPlayers({ search })).players.map(p => p.id);
+      expect(await find('жк')).toEqual(['n1']);
+      expect(await find('郎')).toEqual(['n2']);
+      expect(await find('6')).toEqual([]);
+    });
+
+    it('getPlayers search is quick for a name of one repeated letter', async () => {
+      const name = 'a'.repeat(32);
+      await database.addVisit({ id: 'r1', name, displayName: name });
+      const start = performance.now();
+      const search = 'a'.repeat(10) + 'b';
+      expect((await database.getPlayers({ search })).total).toBe(0);
+      expect(performance.now() - start).toBeLessThan(250);
+    });
+
+    it('getPlayers counts the messages of each player', async () => {
+      const say = (id: string, action: 'msg' | 'join') =>
+        database.addChatLog(action, { id, name: id, displayName: id }, 'hi');
+      for (const id of ['m1', 'm2', '7'])
+        await database.addVisit({ id, name: id, displayName: id });
+      for (const id of ['m1', 'm2', 'm2', 'm2', '7', '7', 'gone'])
+        await say(id, 'msg');
+      await say('m1', 'join');
+
+      const { players } = await database.getPlayers({
+        sort: 'messages',
+        direction: -1,
+      });
+      expect(players.map(p => [p.id, p.messageCount])).toEqual([
+        ['m2', 3],
+        ['7', 2],
+        ['m1', 1],
+      ]);
+      for (const p of players)
+        expect(await database.getPlayerMessageCount(p.id)).toBe(p.messageCount);
+    });
+
+    it.each([
+      ['a page of players', (d: Database) => d.getPlayers()],
+      ['the message sort', (d: Database) => d.getPlayers({ sort: 'messages' })],
+      ['a search', (d: Database) => d.getPlayers({ search: 'cake' })],
+      ['one player', (d: Database) => d.getPlayerMessageCount('p1')],
+      [
+        'a from: search',
+        async (d: Database) => {
+          await d.addVisit({ id: 'p1', name: 'Cake', displayName: 'Cake' });
+          await d.searchChats({ query: 'from:cake hello' });
+        },
+      ],
+    ])('seeks a sender in the chat log for %s', async (_name, run) => {
+      const plans = await queryPlans(sqlite, `"chat_logs"."user", '$.id'`, run);
+      expect(plans.length).toBeGreaterThan(0);
+      for (const plan of plans) {
+        const steps = plan.filter(step => step.includes('chat_logs'));
+        expect(steps.length).toBeGreaterThan(0);
+        for (const step of steps)
+          expect(step).toMatch(
+            /^SEARCH chat_logs USING .*chat_logs_user_id_action_created_idx \(<expr>=\?/,
+          );
+      }
     });
 
     it('getPlayers pagination', async () => {

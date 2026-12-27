@@ -29,6 +29,7 @@ export const WorldInspector = () => {
   const liveness = useStore($liveness);
 
   const canRevisions = useHasScope(Permissions.WorldRevisions);
+  const canMeta = useHasScope(Permissions.WorldMeta);
   const canUse = useHasScope(Permissions.WorldUse);
   const canLoad = useHasScope(Permissions.WorldLoad);
 
@@ -50,12 +51,15 @@ export const WorldInspector = () => {
     if (!selectedWorld || !liveness.started || !canRevisions) return;
     setLoading(true);
     setRevisions(null);
+    setWorldMeta(null);
+    const world = selectedWorld;
     Promise.all([
-      utils.world.revisions.fetch({ world: selectedWorld }),
-      utils.world.meta.fetch({ world: selectedWorld }),
+      utils.world.revisions.fetch({ world }).catch(() => null),
+      canMeta ? utils.world.meta.fetch({ world }).catch(() => null) : null,
     ]).then(([revs, meta]) => {
-      if (selectedWorldRef.current !== selectedWorld) return;
-      setRevisions(revs?.reverse() ?? null);
+      if (selectedWorldRef.current !== world) return;
+      // a copy, because the query keeps the list it gave
+      setRevisions(revs && [...revs].reverse());
       setWorldMeta(meta ?? null);
       setLoading(false);
     });

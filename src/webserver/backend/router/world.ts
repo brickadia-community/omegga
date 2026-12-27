@@ -1,20 +1,27 @@
 import { readBrdbMeta } from '@util/brdb';
+import { nameInDir } from '@util/file';
 import { z } from 'zod/v4';
 import { ScopeName } from '../scopes';
 import { getContextDeps, protectedProcedure, router } from '../trpc';
+import { worldNameError } from '../worldName';
+
+/** a world name that is safe to put in a console command */
+const worldName = z.string().superRefine((name, ctx) => {
+  const message = worldNameError(name);
+  if (message) ctx.addIssue({ code: 'custom', message });
+});
 
 export const worldRouter = router({
   world: router({
     list: protectedProcedure(ScopeName.WorldList).query(() => {
       const { omegga } = getContextDeps();
-      const prefix = omegga.worldPath + '/';
       return omegga
         .getWorlds()
-        .map(world => world.replace(prefix, '').replace(/\.brdb$/, ''));
+        .map(world => nameInDir(omegga.worldPath, world, '.brdb'));
     }),
 
     revisions: protectedProcedure(ScopeName.WorldRevisions)
-      .input(z.object({ world: z.string() }))
+      .input(z.object({ world: worldName }))
       .query(async ({ input }) => {
         const { omegga } = getContextDeps();
         try {
@@ -29,7 +36,7 @@ export const worldRouter = router({
       }),
 
     meta: protectedProcedure(ScopeName.WorldMeta)
-      .input(z.object({ world: z.string() }))
+      .input(z.object({ world: worldName }))
       .query(async ({ input, ctx }) => {
         const { omegga } = getContextDeps();
         try {
@@ -56,7 +63,7 @@ export const worldRouter = router({
     load: protectedProcedure(ScopeName.WorldLoad)
       .input(
         z.object({
-          world: z.string(),
+          world: worldName,
           revision: z.number().optional(),
         }),
       )
@@ -89,7 +96,7 @@ export const worldRouter = router({
     use: protectedProcedure(ScopeName.WorldUse)
       .input(
         z.object({
-          world: z.string().optional(),
+          world: worldName.optional(),
         }),
       )
       .mutation(async ({ input, ctx }) => {
@@ -108,7 +115,7 @@ export const worldRouter = router({
     create: protectedProcedure(ScopeName.WorldCreate)
       .input(
         z.object({
-          name: z.string(),
+          name: worldName,
           level: z
             .enum(['Plate', 'Space', 'Studio', 'Peaks', 'Wilds'])
             .optional(),
@@ -138,7 +145,7 @@ export const worldRouter = router({
       .input(
         z
           .object({
-            name: z.string().optional(),
+            name: worldName.optional(),
           })
           .optional()
           .default({}),

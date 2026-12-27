@@ -1,4 +1,5 @@
 import { type IPluginCommand } from '@/plugin';
+import { PluginLoader } from '@omegga/plugin';
 import { Plugin } from '@omegga/plugin/interface';
 import Omegga from '@omegga/server';
 import EventEmitter from 'events';
@@ -91,6 +92,34 @@ describe('terminal', () => {
     // the 'error' handler prints through the terminal - a throw here rejects
     // omegga's uncaughtException handler and loops back into it forever
     expect(() => omegga.emit('error', new Error('boom'))).not.toThrow();
+  });
+});
+
+describe('/plugins reload', () => {
+  it('loads the other plugins again when one cannot be stopped', async () => {
+    const {
+      terminal,
+      plugins: [a, stuck, off],
+      lines,
+    } = setup(['a', []], ['stuck', []], ['off', []]);
+    for (const plugin of [a, stuck, off]) await plugin.load();
+    stuck.unload = async () => false;
+    vi.spyOn(a, 'isEnabled').mockReturnValue(true);
+    vi.spyOn(stuck, 'isEnabled').mockReturnValue(true);
+    vi.spyOn(off, 'isEnabled').mockReturnValue(false);
+    const loader = terminal.omegga.pluginLoader!;
+    const scan = vi.fn();
+    Object.assign(loader, {
+      scan,
+      unload: PluginLoader.prototype.unload,
+      loadEnabled: PluginLoader.prototype.loadEnabled,
+    });
+
+    await terminal.handleLine('/plugins reload');
+
+    expect([a, stuck, off].map(p => p.isLoaded())).toEqual([true, true, false]);
+    expect(scan).not.toHaveBeenCalled();
+    expect(lines.join('\n')).toMatch(/Could not unload stuck/);
   });
 });
 

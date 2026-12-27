@@ -22,6 +22,23 @@ export const monthShape = (year: number, month: number) => ({
   startDay: new Date(year, month, 1).getDay(),
 });
 
+/** Days that can be picked, as year to month to day */
+export type CalendarDays = Record<
+  number,
+  Record<number, Record<number, boolean>>
+>;
+
+/** The days some times are on, here where the calendar is shown. */
+export const daysOf = (times: number[]) => {
+  const days: CalendarDays = {};
+  for (const time of times) {
+    const date = new Date(time);
+    const months = (days[date.getFullYear()] ??= {});
+    (months[date.getMonth()] ??= {})[date.getDate()] = true;
+  }
+  return days;
+};
+
 export const Calendar = ({
   prevYear,
   nextYear,
@@ -46,7 +63,7 @@ export const Calendar = ({
    * to today, which is what a plain date picker wants; the history view passes
    * the days it actually has messages for.
    */
-  available?: Record<number, Record<number, Record<number, boolean>>>;
+  available?: CalendarDays;
   onPick: (year: number, month: number, day: number) => void;
 }) => {
   const now = new Date();

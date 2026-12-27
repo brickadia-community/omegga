@@ -277,8 +277,10 @@ who may do what (a shared secret in a header, say); `user` is null for anonymous
 }
 ```
 
-For logged-in requests, a POST, PUT, PATCH or DELETE from another site's page is refused, so a
-page elsewhere can't act with a user's login. The `cookie` header is never passed on. A
+A POST, PUT, PATCH, or DELETE from another site's page is refused, so a page elsewhere can't act
+with a user's login. A public plugin still gets it, with `user` set to null. A GET from another
+site, such as a link, does come with the login, so a GET must not change anything. The `cookie`
+header is never passed on. A
 plugin has 10 seconds to answer (504 after that); a handler that throws answers 500.
 
 ## Plugin File
@@ -308,15 +310,16 @@ This is an example `plugin.json`, located inside a plugin folder. The plugin fil
 - `dependencies` - optional, declares dependencies on other plugins
   - Can be a string specifying the GitHub repository URL (e.g., `"otherPlugin": "https://github.com/owner/repo"`)
   - Can be an object with optional properties:
-    - `optional` - if `true`, the plugin will load even if this dependency is missing
+    - `optional` - set this to `true` when the plugin works without the dependency
     - `repo` - GitHub repository URL where the dependency can be found (e.g., `"https://github.com/owner/repo"`)
   - Dependencies are automatically loaded before the dependent plugin
+  - Omegga doesn't install dependencies. When one is missing, omegga prints a warning with its name (unless it is `optional`) and still loads the plugin, so check that `Omegga.getPlugin(name)` finds it before you use it
 - `loadPriority` - optional, numeric priority for load order (lower/negative numbers load earlier, higher/positive numbers load later, undefined loads in the middle)
 - `loadBefore` - optional, array of plugin names that should load after this plugin
-- `loadAfter` - optional, array of plugin names that should load before this plugin
+- `loadAfter` - optional, array of plugin names that should load before this plugin. Names in `loadBefore` and `loadAfter` that aren't installed are ignored
 - `os` - optional (omegga 1.24.0+), the systems the plugin runs on: `linux` or `windows` (`win32` works too, as in npm). `!name` excludes one, as in npm's `os` field. Omegga skips a plugin that excludes the system it runs on, `omegga install` refuses it, and on Windows omegga warns about a plugin without this field. At run time, `Omegga.platform` says which system omegga is on (`linux` or `windows`), in every plugin format.
 
-**Note:** Omegga will automatically resolve the correct load order based on dependencies, `loadPriority`, `loadBefore`, and `loadAfter` constraints. If there's a cyclic dependency or conflicting constraints, plugins may fail to load.
+**Note:** Omegga will automatically resolve the correct load order based on dependencies, `loadPriority`, `loadBefore`, and `loadAfter` constraints. If plugins depend on each other in a circle, omegga prints a warning with their names and loads all of them, without part of the order they asked for.
 
 ## Plugin Store
 

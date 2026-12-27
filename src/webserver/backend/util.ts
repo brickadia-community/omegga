@@ -4,7 +4,18 @@ import type { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { z } from 'zod/v4';
 import { createSelfSignedCertificate } from './selfSigned';
+
+/**
+ * What was typed to find a player or a user. Only the start of a longer text
+ * counts: no name is that long, and a search takes longer the longer it is.
+ */
+export const nameSearch = z
+  .string()
+  .optional()
+  .default('')
+  .transform(text => text.slice(0, 64));
 
 // generate SSL certs for the https server
 export async function getSSLKeys(dataPath: string) {

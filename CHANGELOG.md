@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- Log the exit code or signal when the game exits unexpectedly
+- Fix several ways plugins could shut omegga down or keep the server from starting
+- Fix safe plugin methods failing or never finishing
+- Fix reloads leaving plugins off, and plugin settings being lost
+- `findPlayerByName` ignores capitals and prefers exact names
+- Quotes and line breaks can't start another console command
+- Editing another user needs all of their permissions and a higher role, and web requests from other sites are refused
+- Fix bans and player search in the web UI
+- Fix opening and loading worlds from the web UI on Windows
+
 ## 1.24.3 - 2026-12-20
 
 ### Fixes

@@ -81,14 +81,16 @@ export const pluginRouter = router({
         log('Unloading current plugins');
         let success = await omegga.pluginLoader.unload();
         if (!success) {
-          error('Could not unload all plugins');
+          error('Could not unload all plugins, loading the others again');
+          await omegga.pluginLoader.loadEnabled();
           return false;
         }
 
         log('Scanning for new plugins');
         success = await omegga.pluginLoader.scan();
         if (!success) {
-          error('Could not scan for plugins');
+          error('Could not scan for plugins, loading them again');
+          await omegga.pluginLoader.loadEnabled();
           return false;
         }
 

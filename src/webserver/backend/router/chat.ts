@@ -23,12 +23,18 @@ export const chatRouter = router({
           web: true,
         };
 
+        // the game never gets a longer line, and some characters are sent as
+        // several, so what doesn't fit is left out everywhere
+        const line = () =>
+          `"[<b><color=\\"ff00ff\\">${user.name}</></>]: ${parseLinks(sanitize(message))}"`;
+        while (message && line().length >= 512) message = message.slice(0, -1);
+        // half of an emoji that was cut in two
+        message = message.replace(/[\ud800-\udbff]$/, '');
+
         const chatLog = await database.addChatLog('msg', user, message);
         serverEvents.emit('chat', chatLog);
 
-        omegga.broadcast(
-          `"[<b><color=\\"ff00ff\\">${user.name}</></>]: ${parseLinks(sanitize(message))}"`,
-        );
+        omegga.broadcast(line());
         Logger.log(`[${user.name.brightMagenta.underline}]: ${message}`);
 
         return 'ok';
@@ -80,7 +86,7 @@ export const chatRouter = router({
 
     calendar: protectedProcedure(ScopeName.ChatCalendar).query(() => {
       const { database } = getContextDeps();
-      return database.calendar.years;
+      return database.calendar.times;
     }),
 
     onMessage: protectedProcedure(ScopeName.ChatRecent).subscription(

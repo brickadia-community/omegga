@@ -29,6 +29,15 @@ function updateJSONCache(file: string) {
   return cachedJSON[file];
 }
 
+/**
+ * The name of a file in a folder, without its extension. It has forward
+ * slashes on every system, as the game writes names in folders.
+ */
+export const nameInDir = (dir: string, file: string, extension: string) => {
+  const name = path.relative(dir, file).split(path.sep).join('/');
+  return name.endsWith(extension) ? name.slice(0, -extension.length) : name;
+};
+
 // read cached json
 export function readCachedJSON(file: string, expire = 5000) {
   const now = Date.now();

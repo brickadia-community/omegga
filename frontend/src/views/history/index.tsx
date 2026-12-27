@@ -8,6 +8,7 @@ import {
 import {
   Button,
   Calendar,
+  type CalendarDays,
   ChatEntry,
   InfiniteScroll,
   type InfiniteScrollHandle,
@@ -17,6 +18,7 @@ import {
   NavHeader,
   PageContent,
   SideNav,
+  daysOf,
 } from '@components';
 import { useHasScope, useRequireScope } from '@hooks';
 import {
@@ -66,9 +68,7 @@ export const HistoryView = () => {
   const [loading, setLoading] = useState(true);
   const [firstLoad, setFirstLoad] = useState(true);
   const [showCalendar, setShowCalendar] = useState(false);
-  const [calendar, setCalendar] = useState<
-    Record<number, Record<number, Record<number, boolean>>>
-  >({});
+  const [calendar, setCalendar] = useState<CalendarDays>({});
   const [_historyKey, setHistoryKey] = useState(0);
 
   const nowYear = useMemo(() => new Date().getFullYear(), []);
@@ -108,8 +108,7 @@ export const HistoryView = () => {
 
   const getCalendar = useCallback(async () => {
     setLoading(true);
-    const calendarData = await utils.chat.calendar.fetch();
-    setCalendar(calendarData);
+    setCalendar(daysOf(await utils.chat.calendar.fetch()));
     setLoading(false);
   }, []);
 

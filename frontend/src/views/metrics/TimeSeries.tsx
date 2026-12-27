@@ -183,8 +183,9 @@ export const TimeSeries = ({ series, unit, kind, height = 180 }: Props) => {
     const rawMax = values.length ? Math.max(...values) : 1;
     const rawMin = values.length ? Math.min(...values) : 0;
     // anchor at zero unless the data sits well above it, where a zeroed axis
-    // would flatten everything interesting into one line
-    const zeroed = rawMin >= 0 && rawMin <= rawMax * 0.4;
+    // would flatten everything interesting into one line. A value that never
+    // changes has nothing to flatten, and at its own minimum looks like zero
+    const zeroed = rawMin >= 0 && (rawMin <= rawMax * 0.4 || rawMin === rawMax);
     const max = niceCeiling(rawMax || 1);
     const min = zeroed ? 0 : rawMin;
 

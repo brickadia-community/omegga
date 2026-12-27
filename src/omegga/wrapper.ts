@@ -82,7 +82,9 @@ class OmeggaWrapper extends EventEmitter {
       this.#emitLine(line, info);
     });
     this.#server.on('err', (line: string) => this.emit('err', line));
-    this.#server.on('closed', () => this.emit('closed'));
+    this.#server.on('closed', (code, signal) =>
+      this.emit('closed', code, signal),
+    );
 
     this.addMatcher = this.logWrangler.addMatcher;
     this.addWatcher = this.logWrangler.addWatcher;

@@ -242,27 +242,32 @@ The backend remains the source of truth -- frontend checks are for UX only.
 
 ## Privilege Escalation Prevention
 
-All user-management mutations (`passwd`, `ban`, `delete`, `permissions`, `grantRole`, `revokeRole`, `resetMfa`) enforce user hierarchy checks via `checkUserHierarchy`. The actor's highest role order must be strictly greater than the target's highest role order. The owner is always protected and cannot be targeted by non-owners.
+All user-management mutations (`passwd`, `ban`, `delete`, `permissions`, `grantRole`, `revokeRole`, `resetMfa`) enforce user hierarchy checks via `checkUserHierarchy`. For anyone but an owner, two things must hold:
+
+1. **Rank**: the actor's highest role order must be strictly greater than the target's highest role order. A target with no roles passes.
+2. **Containment**: the actor must have every permission the target has, counting direct, role, and default permissions on both sides. Someone who could set the password of a user with more permissions could sign in as them, and role order alone doesn't show permissions granted to a user directly.
+
+The owner is always protected and cannot be targeted by non-owners.
 
 ### Self-Action Prevention
 Users cannot: change their own permissions, grant/revoke roles to/from themselves, disable themselves, or delete themselves. Self-service password change is allowed but requires the current password.
 
 ### User Permissions
-When a non-owner user edits another user's permissions, the backend checks that the editor is not granting scopes they don't have themselves. The mutation resolves all scopes in the proposed `PermissionSet` against the editor's effective permissions (direct + roles + defaults) and rejects any scope the editor lacks. The target user must also be below the editor in the role hierarchy.
+When a non-owner user edits another user's permissions, the backend checks that the editor is not granting scopes they don't have themselves. The mutation resolves all scopes in the proposed `PermissionSet` against the editor's effective permissions (direct + roles + defaults) and rejects any scope the editor lacks. The target user must also pass the rank and containment checks above.
 
 ### Role Permissions
-When editing or creating a role's permissions, the user must have both `role.edit` and `role.grantPermission`. The hierarchy check ensures the target role is below the user's level. The escalation check ensures the user has every permission they are granting to the role, using their full effective permissions (direct + roles + defaults).
+When editing or creating a role's permissions, the user must have both `role.edit` and `role.grantPermission`. The hierarchy check ensures the target role is below the user's level. The escalation check ensures the user has every permission they are granting to the role from their **assigned roles** that are above it. Direct and default permissions don't count. Only an owner can take a permission away from a role.
 
 ### Default Permissions
-Editing default permissions requires `role.defaultPermissions`. The same escalation check applies -- users cannot add permissions to the defaults that they don't have themselves. Note that removing default permissions is allowed (this can affect all users who rely on defaults).
+Editing default permissions requires `role.defaultPermissions`. The same escalation check applies to the whole set that is saved, not only to what was added: the user's assigned roles need every permission in it, including the ones the defaults already had. Only an owner can take a permission away from the defaults.
 
 ### Role Assignment
 Granting a role requires `user.grantRole`. Three checks are enforced:
 1. **Hierarchy**: the role being granted must be below the actor's highest role that grants `user.grantRole`
 2. **Containment**: the actor must possess every permission contained in the role being granted (prevents indirect privilege escalation through role assignment)
-3. **Target protection**: the target must be below the actor in the role hierarchy
+3. **Target protection**: the target must pass the rank and containment checks above
 
-Revoking a role requires the same hierarchy check on the role being revoked, plus the target must be below the actor.
+Revoking a role requires the same hierarchy check on the role being revoked, plus the same target protection.
 
 ### Role Reordering
 Reorder requires `role.edit` from an **assigned role** (not from default/direct permissions, which return `Infinity` and would bypass all hierarchy). Non-owners must submit all roles below their level (no partial reorders). The reorder preserves the order slots of unmanaged roles, preventing collisions with roles above the actor's level.

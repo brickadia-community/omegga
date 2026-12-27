@@ -6,6 +6,7 @@ import {
   type PermissionSet,
 } from '../permissions';
 import { verifyToken } from '../totp';
+import { nameSearch } from '../util';
 import {
   actorHasAllPermissions,
   checkPermissionEscalation,
@@ -30,7 +31,7 @@ export const userRouter = router({
         z
           .object({
             page: z.number().optional().default(0),
-            search: z.string().optional().default(''),
+            search: nameSearch,
             sort: z.string().optional().default('name'),
             direction: z.number().optional().default(1),
           })
@@ -160,6 +161,8 @@ export const userRouter = router({
         if (typeof username !== 'string' || typeof password !== 'string')
           return 'username/password not a string';
         if (!username.match(/^\w{1,32}$/)) return 'username is not allowed';
+        if (password.length === 0 || password.length > 128)
+          return 'invalid password size';
         if (!(await database.userExists(username)))
           return 'user does not exist';
 
@@ -341,7 +344,8 @@ export const userRouter = router({
 
         const target = await database.findUserByUsername(username);
         if (!target) return 'user does not exist';
-        if (target.isOwner) return 'cannot modify the owner';
+        const hierErr = await checkUserHierarchy(ctx.user, target);
+        if (hierErr) return hierErr;
 
         const role = await database.getRole(roleId);
         if (!role) return 'role not found';
@@ -378,7 +382,8 @@ export const userRouter = router({
 
         const target = await database.findUserByUsername(username);
         if (!target) return 'user does not exist';
-        if (target.isOwner) return 'cannot modify the owner';
+        const hierErr = await checkUserHierarchy(ctx.user, target);
+        if (hierErr) return hierErr;
 
         const role = await database.getRole(roleId);
         if (!role) return 'role not found';

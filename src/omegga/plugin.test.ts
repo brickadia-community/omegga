@@ -3,9 +3,13 @@ import { mockOmegga } from '@/test/util';
 import { runPluginMigrations } from '@/db/migrate';
 import BetterSqlite3 from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import Logger from '@/logger';
 import MetricsServer from '@/metrics';
-import { PluginLoader, PluginStorage } from './plugin';
+import { type IPluginJSON, PluginLoader, PluginStorage } from './plugin';
 
 describe('PluginStorage', () => {
   const omegga = mockOmegga();
@@ -51,6 +55,30 @@ describe('PluginStorage', () => {
       },
     ).toEqual({ c: 0 });
     sqlite.close();
+  });
+});
+
+describe('PluginLoader.reload', () => {
+  it('goes on after a plugin that fails, and says that one did', async () => {
+    vi.spyOn(Logger, 'errorp').mockImplementation(() => {});
+    const omegga = mockOmegga();
+    const loader = new PluginLoader(process.cwd(), omegga);
+    const names = ['stuck', 'refuses', 'throws', 'fine'];
+    const [stuck, refuses, throws, fine] = (loader.plugins = names.map(
+      name => new MockPlugin(name, omegga),
+    )) as MockPlugin[];
+    for (const plugin of loader.plugins)
+      vi.spyOn(plugin, 'isEnabled').mockReturnValue(true);
+    stuck.loaded = fine.loaded = true;
+    vi.spyOn(stuck, 'unload').mockResolvedValue(false);
+    vi.spyOn(refuses, 'load').mockResolvedValue(false);
+    vi.spyOn(throws, 'load').mockRejectedValue(new Error('no'));
+    expect(await loader.reload()).toBe(false);
+    expect(fine.isLoaded()).toBe(true);
+
+    loader.plugins = [fine];
+    expect(await loader.reload()).toBe(true);
+    vi.restoreAllMocks();
   });
 });
 
@@ -154,6 +182,172 @@ describe('PluginLoader.calculateLoadOrder', () => {
       'b',
       'a',
     ]);
+  });
+});
+
+describe('plugins that depend on missing plugins or each other', () => {
+  const omegga = mockOmegga();
+  afterEach(() => void vi.restoreAllMocks());
+
+  it('orders nothing for a skipped plugin with a name already used', () => {
+    const warn = vi.spyOn(Logger, 'warnp').mockImplementation(() => {});
+    const names = PluginLoader.calculateLoadOrder([
+      new MockPlugin('a', omegga, { config: { loadAfter: ['b'] } }),
+      new MockPlugin('b', omegga),
+      new MockPlugin('a', omegga, {
+        config: { loadBefore: ['b'], dependencies: { gone: '' } },
+      }),
+    ]).map(p => p.getName());
+    expect(names).toEqual(['b', 'a']);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  /** the load order by name, and the warnings without their colors */
+  function order(configs: Record<string, Partial<IPluginJSON>>) {
+    const warn = vi.spyOn(Logger, 'warnp').mockImplementation(() => {});
+    const names = PluginLoader.calculateLoadOrder(
+      Object.entries(configs).map(
+        ([name, config]) => new MockPlugin(name, omegga, { config }),
+      ),
+    ).map(p => p.getName());
+    const warnings = warn.mock.calls.map(args =>
+      // eslint-disable-next-line no-control-regex -- color codes
+      args.join(' ').replace(/\x1b\[\d+m/g, ''),
+    );
+    return { names, warnings };
+  }
+
+  it('is quiet about an optional dependency that is not installed', () => {
+    const { names, warnings } = order({
+      a: { dependencies: { missing: { optional: true } } },
+      b: { loadAfter: ['missing'] },
+      c: { loadBefore: ['missing', 'b'] },
+    });
+    expect([...names].sort()).toEqual(['a', 'b', 'c']);
+    expect(names.indexOf('c')).toBeLessThan(names.indexOf('b'));
+    expect(warnings).toEqual([]);
+  });
+
+  it('warns about a required dependency that is not installed', () => {
+    const { names, warnings } = order({
+      a: {
+        dependencies: {
+          lib1: 'https://example.com/owner/lib1',
+          lib2: { optional: false, repo: 'https://example.com/owner/lib2' },
+          lib3: {},
+          b: {},
+        },
+      },
+      b: {},
+    });
+    expect(names).toEqual(['b', 'a']);
+    expect(warnings).toEqual([
+      'Plugin a needs lib1, which is not installed (https://example.com/owner/lib1)',
+      'Plugin a needs lib2, which is not installed (https://example.com/owner/lib2)',
+      'Plugin a needs lib3, which is not installed',
+    ]);
+  });
+
+  it('warns about a cycle and still loads every plugin', () => {
+    const { names, warnings } = order({
+      // needed by the cycle, but not part of it
+      base: {},
+      a: { dependencies: { b: {}, base: {} } },
+      b: { loadAfter: ['c'] },
+      c: { dependencies: { a: {} } },
+      // needs the cycle, but isn't part of it either
+      user: { dependencies: { a: {} } },
+      z: {},
+    });
+    expect([...names].sort()).toEqual(['a', 'b', 'base', 'c', 'user', 'z']);
+    expect(names.indexOf('base')).toBeLessThan(names.indexOf('a'));
+    expect(names.indexOf('a')).toBeLessThan(names.indexOf('user'));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/a, b, c/);
+    expect(warnings[0]).not.toMatch(/base|user|z/);
+  });
+
+  it('keeps an order between two cycles', () => {
+    // a and c wait for each other, so do b and d, and b also needs c
+    const { names, warnings } = order({
+      a: { loadAfter: ['c'] },
+      b: { loadAfter: ['d'], dependencies: { c: {} } },
+      c: { loadAfter: ['a'] },
+      d: { loadAfter: ['b'] },
+    });
+    expect(names).toHaveLength(4);
+    expect(names.indexOf('c')).toBeLessThan(names.indexOf('b'));
+    expect(warnings).toHaveLength(2);
+  });
+
+  it('ignores dependencies that are not an object', () => {
+    const { warnings } = order({
+      a: { dependencies: ['b'] as unknown as IPluginJSON['dependencies'] },
+      b: {},
+    });
+    expect(warnings).toEqual([]);
+  });
+
+  it('warns about each cycle', () => {
+    const { names, warnings } = order({
+      a: { loadAfter: ['b'] },
+      b: { loadAfter: ['a'] },
+      c: { loadBefore: ['d'], loadAfter: ['d'] },
+      d: {},
+      e: { dependencies: { e: {} } },
+    });
+    expect([...names].sort()).toEqual(['a', 'b', 'c', 'd', 'e']);
+    expect(warnings.map(w => w.match(/a, b|c, d|\be\b/)?.[0]).sort()).toEqual([
+      'a, b',
+      'c, d',
+      'e',
+    ]);
+  });
+
+  it('ignores load order fields that are not lists', () => {
+    const { names } = order({
+      a: { dependencies: null, loadAfter: null, loadBefore: 5 } as object,
+      b: { loadAfter: ['a'] },
+    });
+    expect(names).toEqual(['a', 'b']);
+  });
+
+  it('scans a folder that has both', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omegga-scan-'));
+    vi.spyOn(Logger, 'warnp').mockImplementation(() => {});
+    fs.mkdirSync(path.join(dir, 'data'));
+    const loader = new PluginLoader(dir);
+    try {
+      const configs: Record<string, Partial<IPluginJSON>> = {
+        a: { dependencies: { missing: { optional: true } } },
+        b: { loadBefore: ['missing'], loadAfter: ['c'] },
+        c: { loadAfter: ['b'] },
+      };
+      for (const [name, config] of Object.entries(configs)) {
+        const plugin = path.join(dir, 'plugins', name);
+        fs.mkdirSync(plugin, { recursive: true });
+        fs.writeFileSync(path.join(plugin, 'omegga.main.js'), '');
+        fs.writeFileSync(
+          path.join(plugin, 'doc.json'),
+          JSON.stringify({ name, commands: [] }),
+        );
+        fs.writeFileSync(
+          path.join(plugin, 'plugin.json'),
+          JSON.stringify({ ...config, os: ['linux', 'windows'] }),
+        );
+      }
+      expect(await loader.scan()).toBe(true);
+      expect(loader.plugins.map(p => p.getName()).sort()).toEqual([
+        'a',
+        'b',
+        'c',
+      ]);
+    } finally {
+      (
+        loader.pluginDb as unknown as { $client: { close(): void } }
+      ).$client.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
